@@ -1,0 +1,16 @@
+{
+  "$schema": "https://langgra.ph/schema.json",
+  "dependencies": [
+    "."
+  ],
+  "graphs": {
+    "agent": "case_agent.agent:agent",
+    "prd_clean": "prd_cleaner.agent:prd_agent",
+    "research": "main:agent"
+  },
+  "http": {
+    "app": "./case_agent/api.py:app"
+  },
+  "env": ".env",
+  "image_distro": "wolfi"
+}
