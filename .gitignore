@@ -26,3 +26,4 @@ wheels/
 
 # Internal requirement document for debugging
 调试用需求文档.md
+.env.example/

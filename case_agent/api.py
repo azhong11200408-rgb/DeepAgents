@@ -16,7 +16,7 @@ from starlette.routing import Route
 
 from case_agent.errors import CaseAgentError
 from case_agent.schemas import EXTENSIONS, MAX_FILE_BYTES
-from case_agent.services.exporter import suite_to_markdown, suite_to_xlsx
+from case_agent.services.exporter import suite_to_markdown, suite_to_xlsx, suite_to_xmind
 from case_agent.services.parser import validate_file
 from case_agent.services.storage import DocumentStore
 
@@ -74,7 +74,7 @@ async def capabilities(_: Request) -> JSONResponse:
         {
             "extensions": sorted(EXTENSIONS),
             "max_file_bytes": MAX_FILE_BYTES,
-            "exports": ["xlsx", "json", "md"],
+            "exports": ["xmind", "xlsx", "json", "md"],
             "schema_version": "1.0",
         }
     )
@@ -112,8 +112,11 @@ async def download_test_suite(request: Request) -> Response:
         elif export_format == "xlsx":
             content = await asyncio.to_thread(suite_to_xlsx, suite)
             media_type = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        elif export_format == "xmind":
+            content = await asyncio.to_thread(suite_to_xmind, suite)
+            media_type = "application/vnd.xmind.workbook"
         else:
-            raise CaseAgentError("invalid_export", "仅支持 xlsx、json、md 导出格式。", 400)
+            raise CaseAgentError("invalid_export", "仅支持 xmind、xlsx、json、md 导出格式。", 400)
         return Response(
             content,
             media_type=media_type,

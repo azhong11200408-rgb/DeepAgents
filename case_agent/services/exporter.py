@@ -1,8 +1,11 @@
-"""Markdown and Excel exports for a generated test suite."""
+"""Markdown, Excel and native XMind exports for a generated test suite."""
 
 from __future__ import annotations
 
 import io
+import json
+import uuid
+import zipfile
 
 from openpyxl import Workbook
 from openpyxl.styles import Alignment, Font, PatternFill
@@ -66,6 +69,98 @@ def suite_to_markdown(suite: TestSuite) -> str:
     else:
         lines.append("无")
     return "\n".join(lines).rstrip() + "\n"
+
+
+def suite_to_xmind(suite: TestSuite) -> bytes:
+    """Build an XMind Zen / 2024+ workbook using only the standard library."""
+    category_labels = {
+        "positive": "正向",
+        "negative": "反向",
+        "boundary": "边界",
+        "permission": "权限",
+        "exception": "异常",
+        "state_transition": "状态转换",
+    }
+    priority_markers = {"P0": 1, "P1": 2, "P2": 3, "P3": 4}
+
+    def topic(title: str, notes: str = "") -> dict:
+        result = {
+            "id": uuid.uuid4().hex,
+            "class": "topic",
+            "title": title,
+        }
+        if notes:
+            result["notes"] = {"plain": {"content": notes}}
+        return result
+
+    def attach(parent: dict, children: list[dict]) -> None:
+        if children:
+            parent["children"] = {"attached": children}
+
+    root = topic(f"{suite.title} - 测试套件")
+    root["structureClass"] = "org.xmind.ui.logic.right"
+    point_branches = []
+    for point in suite.points:
+        point_notes = (
+            f"业务规则：{point.business_rule}\n"
+            f"测试场景：{point.scenario}\n"
+            f"原文依据：{point.source_excerpt}"
+        )
+        point_topic = topic(f"{point.id} {point.title}", point_notes)
+        case_branches = []
+        for case in suite.cases:
+            if case.point_id != point.id:
+                continue
+            case_notes = (
+                f"前置条件：{'；'.join(case.preconditions)}\n"
+                f"测试数据：{'；'.join(case.test_data) if case.test_data else '无'}\n"
+                f"假设与待确认：{'；'.join(case.assumptions) if case.assumptions else '无'}"
+            )
+            case_topic = topic(f"{case.id} {case.title}", case_notes)
+            case_topic["markers"] = [
+                {"markerId": f"priority-{priority_markers[case.priority]}"}
+            ]
+            case_topic["labels"] = [category_labels[case.category]]
+            step_branches = []
+            for index, step in enumerate(case.steps, 1):
+                step_topic = topic(f"步骤 {index}：{step.action}")
+                attach(step_topic, [topic(f"预期：{step.expected_result}")])
+                step_branches.append(step_topic)
+            attach(case_topic, step_branches)
+            case_branches.append(case_topic)
+        attach(point_topic, case_branches)
+        point_branches.append(point_topic)
+
+    if suite.open_questions:
+        questions_topic = topic(f"待澄清问题（{len(suite.open_questions)}）")
+        attach(questions_topic, [topic(question) for question in suite.open_questions])
+        point_branches.append(questions_topic)
+    attach(root, point_branches)
+
+    files = {
+        "content.json": [
+            {
+                "id": uuid.uuid4().hex,
+                "class": "sheet",
+                "title": "测试用例",
+                "rootTopic": root,
+            }
+        ],
+        "metadata.json": {
+            "creator": {"name": "DeepAgents CaseAgent", "version": "1.0"}
+        },
+        "manifest.json": {
+            "file-entries": {"content.json": {}, "metadata.json": {}}
+        },
+    }
+    output = io.BytesIO()
+    with zipfile.ZipFile(output, "w", compression=zipfile.ZIP_DEFLATED) as workbook:
+        for filename, payload in files.items():
+            workbook.writestr(
+                filename,
+                json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8"),
+            )
+    return output.getvalue()
 
 
 def _style_sheet(sheet, widths: dict[str, int]) -> None:
