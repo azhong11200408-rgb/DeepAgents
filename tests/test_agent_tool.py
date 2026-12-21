@@ -217,11 +217,12 @@ class AgentToolTests(unittest.TestCase):
 
                 async def fake_generate_suite(parsed, document_metadata, **kwargs):
                     progress = kwargs["progress"]
+                    # 新并发语义：running 的 current 为「已完成数」（起始为 0），done 的 current 为完成总数
                     await progress(
                         {
                             "type": "test_case_progress",
                             "stage": "analyzing",
-                            "current": 1,
+                            "current": 0,
                             "total": 1,
                             "status": "running",
                             "points_added": 0,
@@ -237,8 +238,11 @@ class AgentToolTests(unittest.TestCase):
                             "current": 1,
                             "total": 1,
                             "status": "done",
+                            "segment": 1,
                             "points_added": 1,
                             "questions_added": 1,
+                            "segment_points_added": 1,
+                            "segment_questions_added": 1,
                             "point_count": 1,
                             "question_count": 1,
                         }
@@ -247,7 +251,7 @@ class AgentToolTests(unittest.TestCase):
                         {
                             "type": "test_case_progress",
                             "stage": "generating",
-                            "current": 1,
+                            "current": 0,
                             "total": 1,
                             "status": "running",
                             "cases_added": 0,
@@ -383,7 +387,7 @@ class AgentToolTests(unittest.TestCase):
                         {
                             "type": "test_case_progress",
                             "stage": "analyzing",
-                            "current": 1,
+                            "current": 0,
                             "total": 2,
                             "status": "running",
                             "points_added": 0,
@@ -567,6 +571,143 @@ class AgentToolTests(unittest.TestCase):
                 question="文档讲了什么？",
             )
             self.assertIn("上传", answer)
+
+        asyncio.run(run())
+
+    def test_out_of_order_concurrent_segments_and_batches_do_not_crash(self):
+        """并发分段/分批乱序完成（如第 2 段先于第 1 段返回）不得触发 ValueError 导致 internal_error。"""
+        async def run():
+            with tempfile.TemporaryDirectory() as directory:
+                store = DocumentStore(directory)
+                metadata = store.save_document("大文档.md", "# 贷款需求".encode())
+                save_current_cache(store, metadata, "# 贷款需求")
+                suite = make_suite(metadata["document_id"])
+                runtime = SimpleNamespace(
+                    state={
+                        "active_document": {
+                            "document_id": metadata["document_id"],
+                            "filename": metadata["filename"],
+                            "size": metadata["size"],
+                        }
+                    }
+                )
+                empty_priorities = {"P0": 0, "P1": 0, "P2": 0, "P3": 0}
+                empty_categories = {
+                    "positive": 0,
+                    "negative": 0,
+                    "boundary": 0,
+                    "permission": 0,
+                    "exception": 0,
+                    "state_transition": 0,
+                }
+
+                async def out_of_order_generate_suite(parsed, document_metadata, **kwargs):
+                    progress = kwargs["progress"]
+                    # Total=2, start creates analyze-1; then segment=2 finishes BEFORE segment=1!
+                    await progress(
+                        {
+                            "type": "test_case_progress",
+                            "stage": "analyzing",
+                            "current": 0,
+                            "total": 2,
+                            "status": "running",
+                            "points_added": 0,
+                            "questions_added": 0,
+                        }
+                    )
+                    await progress(
+                        {
+                            "type": "test_case_progress",
+                            "stage": "analyzing",
+                            "current": 1,
+                            "total": 2,
+                            "status": "running",
+                            "segment": 2,
+                            "points_added": 3,
+                            "questions_added": 1,
+                        }
+                    )
+                    await progress(
+                        {
+                            "type": "test_case_progress",
+                            "stage": "analyzing",
+                            "current": 2,
+                            "total": 2,
+                            "status": "done",
+                            "segment": 1,
+                            "points_added": 5,
+                            "questions_added": 2,
+                            "segment_points_added": 2,
+                            "segment_questions_added": 1,
+                            "point_count": 5,
+                            "question_count": 2,
+                        }
+                    )
+                    # Total=2 batches; batch=2 finishes BEFORE batch=1!
+                    await progress(
+                        {
+                            "type": "test_case_progress",
+                            "stage": "generating",
+                            "current": 0,
+                            "total": 2,
+                            "status": "running",
+                            "cases_added": 0,
+                            "case_count": 0,
+                            "priority_counts": empty_priorities,
+                            "category_counts": empty_categories,
+                        }
+                    )
+                    await progress(
+                        {
+                            "type": "test_case_progress",
+                            "stage": "generating",
+                            "current": 1,
+                            "total": 2,
+                            "status": "running",
+                            "batch": 2,
+                            "cases_added": 4,
+                            "case_count": 4,
+                            "priority_counts": {"P0": 0, "P1": 4, "P2": 0, "P3": 0},
+                            "category_counts": {**empty_categories, "positive": 4},
+                        }
+                    )
+                    await progress(
+                        {
+                            "type": "test_case_progress",
+                            "stage": "generating",
+                            "current": 2,
+                            "total": 2,
+                            "status": "done",
+                            "batch": 1,
+                            "cases_added": 7,
+                            "segment_cases_added": 3,
+                            "case_count": 7,
+                            "priority_counts": {"P0": 1, "P1": 6, "P2": 0, "P3": 0},
+                            "category_counts": {**empty_categories, "positive": 4, "negative": 3},
+                        }
+                    )
+                    return suite
+
+                with (
+                    patch("case_agent.tools.store", store),
+                    patch("case_agent.tools.get_stream_writer", return_value=lambda _: None),
+                    patch(
+                        "case_agent.tools.generate_suite",
+                        new=AsyncMock(side_effect=out_of_order_generate_suite),
+                    ),
+                ):
+                    content, artifact = await generate_test_cases.coroutine(
+                        tool_call_id="call_ooo",
+                        runtime=runtime,
+                        focus="",
+                        locale="zh",
+                    )
+                self.assertIsNotNone(artifact, content)
+                ids = {item["item_id"] for item in artifact["timeline"]}
+                self.assertIn("analyze-1", ids)
+                self.assertIn("analyze-2", ids)
+                self.assertIn("generate-1", ids)
+                self.assertIn("generate-2", ids)
 
         asyncio.run(run())
 

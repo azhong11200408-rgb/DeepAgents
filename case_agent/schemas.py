@@ -17,9 +17,13 @@ CaseCategory = Literal[
 ]
 
 MAX_FILE_BYTES = 20 * 1024 * 1024
-MAX_DOCUMENT_CHARS = 96_000
-MAX_TEST_POINTS = 80
-EXTENSIONS = {".pdf", ".docx", ".xlsx", ".pptx", ".txt", ".md"}
+# 解析后的 Markdown 上限：生成阶段已按 6000 字符分块并并发处理，
+# 因此大文档不再直接拒绝，只拦截会明显拖垮成本与耗时的超大规模文档。
+MAX_DOCUMENT_CHARS = 400_000
+# 单次生成的测试点上限：分批（每批 3 个测试点）并发生成用例，上限随之放宽。
+MAX_TEST_POINTS = 400
+IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
+EXTENSIONS = {".pdf", ".docx", ".xlsx", ".pptx", ".txt", ".md"} | IMAGE_EXTENSIONS
 
 
 class StrictModel(BaseModel):
@@ -98,3 +102,13 @@ class TestSuite(StrictModel):
     points: list[TestPoint]
     cases: list[TestCase]
     open_questions: list[str]
+    applied_skills: list[str] = Field(default_factory=list)
+
+
+class TestSuiteUpdate(StrictModel):
+    """Editable fields accepted by PUT /test-suites/{suite_id}."""
+
+    title: Text | None = None
+    points: list[TestPoint]
+    cases: list[TestCase]
+    open_questions: list[str] = Field(default_factory=list)

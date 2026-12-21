@@ -7,14 +7,18 @@ gets read/save tools. All heavy payloads stay on disk.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
+import time
 from typing import Annotated, Any
 
 from langchain.tools import ToolRuntime
 from langchain_core.tools import InjectedToolCallId, tool
+from langchain_core.messages import ToolMessage
 from langgraph.config import get_stream_writer
+from langgraph.types import Command
 from pydantic import Field
 
 from case_agent.services.storage import DocumentStore
@@ -25,6 +29,8 @@ from prd_cleaner.schemas import (
     CleanPRDSource,
     PageManifest,
 )
+from prd_cleaner.services.auditor import AuditResult, audit_job
+from prd_cleaner.services.extractor import ExtractionSummary, extract_pages
 from prd_cleaner.services.pipeline import prepare_job
 from prd_cleaner.services.storage import PrdStore, utc_now
 
@@ -34,6 +40,535 @@ prd_store = PrdStore()
 document_store = DocumentStore()
 MAX_AUDIT_PAYLOAD_CHARS = 200_000
 MAX_ISSUES_CHARS = 60_000
+DEFAULT_CLEAN_TIMEOUT_SECONDS = 1800
+
+
+def _clean_timeout_seconds() -> int:
+    raw = os.getenv("PRD_CLEAN_TIMEOUT_SECONDS", str(DEFAULT_CLEAN_TIMEOUT_SECONDS)).strip()
+    try:
+        value = int(raw)
+    except ValueError:
+        return DEFAULT_CLEAN_TIMEOUT_SECONDS
+    return max(60, min(7200, value))
+
+
+class _CleanTrace:
+    """Builds append-only activity events matching the frontend ExecutionTimeline contract."""
+
+    def __init__(self, writer, tool_call_id: str) -> None:
+        self.writer = writer
+        self.tool_call_id = tool_call_id
+        self._started_at = time.monotonic()
+        self._timeline: list[dict[str, Any]] = []
+        self._index: dict[str, int] = {}
+        self._item_started: dict[str, float] = {}
+
+    def elapsed_ms(self) -> int:
+        return max(0, int((time.monotonic() - self._started_at) * 1000))
+
+    def record(
+        self,
+        item_id: str,
+        *,
+        kind: str | None = None,
+        title: str | None = None,
+        status: str = "running",
+        detail: str | None = None,
+        badge: dict[str, str] | None = None,
+    ) -> None:
+        idx = self._index.get(item_id)
+        existing = self._timeline[idx] if idx is not None else None
+        if existing is not None:
+            kind = kind or existing["kind"]
+            title = title or existing["title"]
+            if detail is None:
+                detail = existing.get("detail")
+            if badge is None:
+                badge = existing.get("badge")
+        if not kind or not title:
+            return
+        started = self._item_started.setdefault(item_id, time.monotonic())
+        event: dict[str, Any] = {
+            "type": "activity_event",
+            "tool_call_id": self.tool_call_id,
+            "item_id": item_id,
+            "kind": kind,
+            "title": title,
+            "status": status,
+            "elapsed_ms": max(0, int((time.monotonic() - started) * 1000)),
+        }
+        if detail:
+            event["detail"] = detail
+        if badge:
+            event["badge"] = {"text": badge["text"], "tone": badge.get("tone", "neutral")}
+        if idx is not None:
+            self._timeline[idx] = dict(event)
+        else:
+            self._index[item_id] = len(self._timeline)
+            self._timeline.append(dict(event))
+        self.writer(dict(event))
+
+    def timeline(self) -> list[dict[str, Any]]:
+        return [dict(item) for item in self._timeline]
+
+
+def _format_clean_summary(
+    *,
+    manifest: PageManifest,
+    extraction: ExtractionSummary | None,
+    audit: AuditResult,
+    reused_full_cache: bool,
+    total_elapsed_ms: int,
+) -> str:
+    clean = audit.clean_prd
+    tags = audit.tag_counts
+    elapsed_s = total_elapsed_ms / 1000.0
+    lines = [
+        f"PRD《{manifest.document.filename}》清洗完成（{'命中全链路缓存' if reused_full_cache else f'总耗时 {elapsed_s:.1f}s'}）。",
+        f"- job_id: {manifest.job_id}",
+        f"- 清洗成稿: {audit.clean_prd_path}",
+        f"- 疑点清单: {audit.issues_path}",
+        f"- 页面统计: 共 {manifest.page_count} 页｜保留 {manifest.kept_count} 页｜丢弃 {manifest.dropped_count} 页｜解析引擎 {manifest.converter}",
+    ]
+    if extraction is not None:
+        lines.append(
+            f"- 提取通道: 视觉 {extraction.vision_count} 页｜纯文本快通道 {extraction.text_count} 页｜"
+            f"缓存复用 {extraction.cached_count} 页｜失败 {len(extraction.failed_pages)} 页"
+            f"（提取耗时 {extraction.elapsed_ms / 1000:.1f}s）"
+        )
+    if audit.missing_pages:
+        lines.append(f"- 缺失页号: {audit.missing_pages}")
+    lines.append(
+        f"- 质检结果: 需求条目 {len(clean.items)} 条｜章节 {len(clean.sections)} 个｜术语 {len(clean.glossary)} 条｜"
+        f"模式 {audit.mode}（耗时 {audit.elapsed_ms / 1000:.1f}s）"
+    )
+    lines.append(
+        f"- 高危标签: NOT_DEVELOPED {tags.get('NOT_DEVELOPED', 0)} 条 / "
+        f"SUSPECT_BUG {tags.get('SUSPECT_BUG', 0)} 条 / "
+        f"ENTRY_ONLY {tags.get('ENTRY_ONLY', 0)} 条"
+    )
+    flagged = [item for item in clean.items if item.tags]
+    if flagged:
+        lines.extend(["", "重点高危条目（前 6 条）："])
+        for item in flagged[:6]:
+            pages_ref = "、".join(f"p{p}" for p in item.page_nos)
+            tag_str = "/".join(item.tags)
+            lines.append(f"- [{tag_str}] {item.id} {item.title}（{pages_ref}）：{item.tag_reason or item.description[:80]}")
+    issues_excerpt = audit.issues_markdown.strip()
+    if issues_excerpt:
+        if len(issues_excerpt) > 1800:
+            issues_excerpt = issues_excerpt[:1800].rstrip() + "\n…（更多疑点请在右侧「清洗与疑点」面板查看完整版）"
+        lines.extend(["", "疑点清单摘录：", issues_excerpt])
+    return "\n".join(lines)
+
+
+@tool
+async def clean_prd(
+    tool_call_id: Annotated[str, InjectedToolCallId],
+    runtime: ToolRuntime,
+    document_id: Annotated[
+        str,
+        Field(description="会话已附加文档的 document_id；留空则使用当前会话附件", max_length=64),
+    ] = "",
+    focus: Annotated[
+        str,
+        Field(description="可选：用户特别关注的清洗重点或审计方向，不超过 1000 字", max_length=1000),
+    ] = "",
+    force: Annotated[
+        bool,
+        Field(description="是否忽略缓存强制重新拆页与提取（默认 false，优先复用缓存加速）"),
+    ] = False,
+) -> str | Command:
+    """一站式高速清洗 PRD：本地优先拆页去水印 → 受控并发逐页提取 → 跨页并行质检与落盘。
+
+    自动输出 clean_prd.json 与 prd_issues.md，并实时推送逐页进度与执行时间线。
+    """
+    writer = _writer()
+    trace = _CleanTrace(writer, tool_call_id)
+    stage = "preparing"
+    focus_text = focus.strip()
+
+    progress_state: dict[str, Any] = {
+        "type": "prd_clean_progress",
+        "tool_call_id": tool_call_id,
+        "stage": stage,
+        "page_count": 0,
+        "kept_count": 0,
+        "dropped_count": 0,
+        "completed": 0,
+        "total": 0,
+        "vision_count": 0,
+        "text_count": 0,
+        "cached_count": 0,
+        "failed_count": 0,
+        "pages": [],
+    }
+    page_rows: dict[int, dict[str, Any]] = {}
+
+    def emit_progress(**updates: Any) -> None:
+        progress_state.update(updates)
+        progress_state["elapsed_ms"] = trace.elapsed_ms()
+        if page_rows:
+            progress_state["pages"] = [page_rows[k] for k in sorted(page_rows)]
+        writer(dict(progress_state))
+
+    trace.record("parse", kind="parse", title="拆页与粗清洗", status="running", detail="正在读取会话附件")
+    emit_progress(stage="preparing", detail="正在读取会话附件")
+
+    document = runtime.state.get("active_document") or {}
+    target_id = (document_id or document.get("document_id") or "").strip()
+    if not target_id:
+        trace.record("parse", status="error", detail="当前会话没有附加 PRD 文档")
+        emit_progress(stage="failed", failed_stage=stage, detail="当前会话没有附加 PRD 文档")
+        return "当前会话没有附加 PRD 文档，请引导用户先用输入框附近的上传按钮上传 PDF、DOCX 或 PPTX。"
+
+    try:
+        async with asyncio.timeout(_clean_timeout_seconds()):
+            metadata, content = document_store.read_source(target_id)
+            emit_progress(filename=metadata.filename)
+
+            # Stage 1: fast local split (PyMuPDF / Office COM) with automatic Docling fallback.
+            async def on_parse_progress(stage_name: str, details: dict[str, Any]) -> None:
+                nonlocal stage
+                stage = stage_name
+                detail = str(details.get("detail") or "")
+                trace.record("parse", status="running", detail=detail or "正在拆页与粗清洗")
+                emit_progress(
+                    stage=stage_name,
+                    detail=detail,
+                    page_count=details.get("page_count", progress_state["page_count"]),
+                    kept_count=details.get("kept", progress_state["kept_count"]),
+                    dropped_count=details.get("dropped", progress_state["dropped_count"]),
+                    converter=details.get("converter", progress_state.get("converter")),
+                    cached=bool(details.get("reused")),
+                )
+
+            manifest, reused_manifest = await prepare_job(
+                store=prd_store,
+                filename=metadata.filename,
+                content=content,
+                document={"document_id": target_id},
+                progress=on_parse_progress,
+                force=force,
+            )
+
+            parse_badge = (
+                {"text": "命中缓存", "tone": "neutral"}
+                if reused_manifest
+                else {"text": f"{manifest.kept_count}/{manifest.page_count} 页", "tone": "added"}
+            )
+            trace.record(
+                "parse",
+                status="done",
+                title="拆页与粗清洗（复用缓存）" if reused_manifest else f"拆页与粗清洗（{manifest.converter}）",
+                detail=(
+                    f"共 {manifest.page_count} 页，保留 {manifest.kept_count} 页，"
+                    f"丢弃 {manifest.dropped_count} 页，识别水印 {len(manifest.watermarks)} 类"
+                ),
+                badge=parse_badge,
+            )
+            emit_progress(
+                stage="parsed",
+                job_id=manifest.job_id,
+                converter=manifest.converter,
+                cached=reused_manifest,
+                page_count=manifest.page_count,
+                kept_count=manifest.kept_count,
+                dropped_count=manifest.dropped_count,
+                total=manifest.kept_count,
+            )
+
+            # Fast full-pipeline cache hit when unchanged document & no custom focus & not forced.
+            reused_full = False
+            extraction: ExtractionSummary | None = None
+            audit_result: AuditResult | None = None
+            if not force and not focus_text and reused_manifest:
+                try:
+                    cached_clean = prd_store.read_clean_prd(manifest.job_id)
+                    cached_issues = prd_store.read_issues(manifest.job_id)
+                except PrdCleanError:
+                    cached_clean, cached_issues = None, None
+                if cached_clean is not None and cached_issues is not None:
+                    reused_full = True
+                    for page in manifest.pages:
+                        if page.dropped:
+                            continue
+                        card = prd_store.read_card(manifest.job_id, page.page_no)
+                        page_rows[page.page_no] = {
+                            "page_no": page.page_no,
+                            "status": "done",
+                            "route": "cache",
+                            "page_kind": card.page_kind if card else None,
+                            "title": card.title if card else f"第 {page.page_no} 页",
+                            "anomaly_count": len(card.anomalies) if card else 0,
+                        }
+                    tag_counts = {tag: 0 for tag in ("NOT_DEVELOPED", "SUSPECT_BUG", "ENTRY_ONLY")}
+                    for item in cached_clean.items:
+                        for tag in item.tags:
+                            tag_counts[tag] = tag_counts.get(tag, 0) + 1
+                    audit_result = AuditResult(
+                        job_id=manifest.job_id,
+                        clean_prd=cached_clean,
+                        clean_prd_path=prd_store.clean_prd_path(manifest.job_id),
+                        issues_markdown=cached_issues,
+                        issues_path=prd_store.issues_path(manifest.job_id),
+                        tag_counts=tag_counts,
+                        missing_pages=[],
+                        mode="cache",
+                        elapsed_ms=1,
+                    )
+                    trace.record(
+                        "extract",
+                        kind="analyze",
+                        title="逐页提取（命中缓存）",
+                        status="done",
+                        detail=f"直接复用 {manifest.kept_count} 页已提取卡片",
+                        badge={"text": "缓存命中", "tone": "neutral"},
+                    )
+                    trace.record(
+                        "audit",
+                        kind="generate",
+                        title="跨页质检（命中缓存）",
+                        status="done",
+                        detail=f"直接复用 {len(cached_clean.items)} 条清洗需求与疑点清单",
+                        badge={"text": "缓存命中", "tone": "neutral"},
+                    )
+                    emit_progress(
+                        stage="complete",
+                        completed=manifest.kept_count,
+                        total=manifest.kept_count,
+                        cached_count=manifest.kept_count,
+                        item_count=len(cached_clean.items),
+                        tag_counts=tag_counts,
+                        detail="命中全链路清洗缓存，已秒级返回结果",
+                    )
+
+            if not reused_full:
+                # Stage 2: bounded concurrent single-shot page extraction.
+                stage = "extracting"
+                trace.record(
+                    "extract",
+                    kind="analyze",
+                    title=f"并发逐页提取（0/{manifest.kept_count}）",
+                    status="running",
+                    detail="正在按页面复杂度自动分流（纯文本快通道 + 高清整页视觉通道）",
+                )
+
+                async def on_extract_progress(ev: dict[str, Any]) -> None:
+                    kind = ev.get("event")
+                    if kind == "start":
+                        for row in ev.get("pages") or []:
+                            page_rows[int(row["page_no"])] = dict(row)
+                        detail = (
+                            f"并发 {ev.get('concurrency')} 路：视觉 {ev.get('vision_planned', 0)} 页 / "
+                            f"纯文快通道 {ev.get('text_planned', 0)} 页 / 缓存复用 {ev.get('cached_count', 0)} 页"
+                        )
+                        trace.record(
+                            "extract",
+                            title=f"并发逐页提取（{ev.get('completed', 0)}/{ev.get('total', 0)}）",
+                            status="running",
+                            detail=detail,
+                        )
+                        emit_progress(
+                            stage="extracting",
+                            completed=ev.get("completed", 0),
+                            total=ev.get("total", manifest.kept_count),
+                            cached_count=ev.get("cached_count", 0),
+                            detail=detail,
+                        )
+                    elif kind == "page_start":
+                        pno = int(ev["page_no"])
+                        row = page_rows.setdefault(pno, {"page_no": pno})
+                        row["status"] = "running"
+                        row["route"] = ev.get("route", "vision")
+                        emit_progress(stage="extracting")
+                    elif kind == "page_done":
+                        pno = int(ev["page_no"])
+                        page_rows[pno] = {
+                            "page_no": pno,
+                            "status": "done",
+                            "route": ev.get("route", "vision"),
+                            "page_kind": ev.get("page_kind"),
+                            "title": ev.get("title"),
+                            "anomaly_count": int(ev.get("anomalies") or 0),
+                            "elapsed_ms": int(ev.get("elapsed_ms") or 0),
+                        }
+                        done = int(ev.get("completed") or 0)
+                        total = int(ev.get("total") or manifest.kept_count)
+                        detail = (
+                            f"已完成 p{pno}「{ev.get('title') or ''}」｜"
+                            f"视觉 {ev.get('vision_count', 0)} · 纯文 {ev.get('text_count', 0)} · 缓存 {ev.get('cached_count', 0)}"
+                        )
+                        trace.record(
+                            "extract",
+                            title=f"并发逐页提取（{done}/{total}）",
+                            status="running",
+                            detail=detail,
+                        )
+                        emit_progress(
+                            stage="extracting",
+                            completed=done,
+                            total=total,
+                            vision_count=int(ev.get("vision_count") or 0),
+                            text_count=int(ev.get("text_count") or 0),
+                            cached_count=int(ev.get("cached_count") or 0),
+                            failed_count=int(ev.get("failed_count") or 0),
+                            detail=detail,
+                        )
+                    elif kind == "page_error":
+                        pno = int(ev["page_no"])
+                        page_rows[pno] = {
+                            "page_no": pno,
+                            "status": "error",
+                            "route": ev.get("route", "vision"),
+                            "error": str(ev.get("error") or "提取失败"),
+                            "elapsed_ms": int(ev.get("elapsed_ms") or 0),
+                        }
+                        done = int(ev.get("completed") or 0)
+                        total = int(ev.get("total") or manifest.kept_count)
+                        emit_progress(
+                            stage="extracting",
+                            completed=done,
+                            total=total,
+                            failed_count=int(ev.get("failed_count") or 0),
+                            detail=f"第 {pno} 页提取异常，已跳过并继续其余页面",
+                        )
+
+                extraction = await extract_pages(
+                    store=prd_store,
+                    manifest=manifest,
+                    force=force,
+                    progress=on_extract_progress,
+                )
+                extract_badge_tone = "warn" if extraction.failed_pages else "added"
+                trace.record(
+                    "extract",
+                    status="done",
+                    title=f"并发逐页提取（{extraction.succeeded}/{extraction.total_pages}）",
+                    detail=(
+                        f"视觉 {extraction.vision_count} 页 · 纯文 {extraction.text_count} 页 · "
+                        f"缓存 {extraction.cached_count} 页 · 失败 {len(extraction.failed_pages)} 页"
+                    ),
+                    badge={"text": f"{extraction.succeeded} 页卡片", "tone": extract_badge_tone},
+                )
+
+                # Stage 3: zero-roundtrip parallel cross-page audit.
+                stage = "auditing"
+                trace.record(
+                    "audit",
+                    kind="generate",
+                    title="跨页质检与双稿并行生成",
+                    status="running",
+                    detail="正在统一术语、归并条目、核查三类高危标签，并行产出成稿与疑点清单",
+                )
+                emit_progress(
+                    stage="auditing",
+                    detail="正在跨页质检并并行生成 clean_prd.json 与 prd_issues.md",
+                )
+
+                async def on_audit_progress(ev: dict[str, Any]) -> None:
+                    kind = ev.get("event")
+                    if kind == "audit_batches_start":
+                        detail = f"文档较大，启动 {ev.get('total_batches')} 个并发质检分片（Map-Reduce）"
+                        trace.record("audit", status="running", detail=detail)
+                        emit_progress(stage="auditing", detail=detail)
+                    elif kind == "audit_batch_done":
+                        detail = f"分片质检完成 {ev.get('completed_batches')}/{ev.get('total_batches')}，准备全局收敛"
+                        trace.record("audit", status="running", detail=detail)
+                        emit_progress(stage="auditing", detail=detail)
+
+                audit_result = await audit_job(
+                    store=prd_store,
+                    manifest=manifest,
+                    failed_pages=extraction.failed_pages,
+                    focus=focus_text,
+                    progress=on_audit_progress,
+                )
+                flagged_total = sum(audit_result.tag_counts.values())
+                trace.record(
+                    "audit",
+                    status="done",
+                    title="跨页质检与成稿落盘",
+                    detail=(
+                        f"产出 {len(audit_result.clean_prd.items)} 条需求、{len(audit_result.clean_prd.glossary)} 条规范术语，"
+                        f"命中高危标签 {flagged_total} 条"
+                    ),
+                    badge=(
+                        {"text": f"{flagged_total} 项高危", "tone": "warn"}
+                        if flagged_total > 0
+                        else {"text": f"{len(audit_result.clean_prd.items)} 条需求", "tone": "added"}
+                    ),
+                )
+                emit_progress(
+                    stage="complete",
+                    item_count=len(audit_result.clean_prd.items),
+                    tag_counts=audit_result.tag_counts,
+                    detail="清洗成稿与疑点清单已保存",
+                )
+
+            assert audit_result is not None
+            total_ms = trace.elapsed_ms()
+            summary = _format_clean_summary(
+                manifest=manifest,
+                extraction=extraction,
+                audit=audit_result,
+                reused_full_cache=reused_full,
+                total_elapsed_ms=total_ms,
+            )
+            artifact = {
+                "type": "prd_clean_result",
+                "job_id": manifest.job_id,
+                "filename": manifest.document.filename,
+                "converter": manifest.converter,
+                "page_count": manifest.page_count,
+                "kept_count": manifest.kept_count,
+                "dropped_count": manifest.dropped_count,
+                "item_count": len(audit_result.clean_prd.items),
+                "section_count": len(audit_result.clean_prd.sections),
+                "glossary_count": len(audit_result.clean_prd.glossary),
+                "tag_counts": audit_result.tag_counts,
+                "vision_count": extraction.vision_count if extraction else 0,
+                "text_count": extraction.text_count if extraction else 0,
+                "cached_count": extraction.cached_count if extraction else manifest.kept_count,
+                "failed_pages": audit_result.missing_pages,
+                "reused_full_cache": reused_full,
+                "pages": [page_rows[k] for k in sorted(page_rows)],
+                "timeline": trace.timeline(),
+                "total_elapsed_ms": total_ms,
+            }
+            return Command(
+                update={
+                    "prd_job": {
+                        "job_id": manifest.job_id,
+                        "manifest_path": str(prd_store.manifest_path(manifest.job_id)),
+                        "clean_prd_path": str(audit_result.clean_prd_path),
+                        "issues_path": str(audit_result.issues_path),
+                    },
+                    "messages": [
+                        ToolMessage(
+                            content=summary,
+                            tool_call_id=tool_call_id,
+                            name="clean_prd",
+                            artifact=artifact,
+                        )
+                    ],
+                }
+            )
+    except PrdCleanError as exc:
+        active_item = "parse" if stage in {"preparing", "converting", "cleaning"} else "extract" if stage == "extracting" else "audit"
+        trace.record(active_item, status="error", detail=exc.message)
+        emit_progress(stage="failed", failed_stage=stage, detail=exc.message)
+        return f"PRD 清洗失败（{exc.code}）：{exc.message}"
+    except TimeoutError:
+        trace.record("audit" if stage == "auditing" else "extract", status="error", detail="清洗任务超时")
+        emit_progress(stage="failed", failed_stage=stage, detail="清洗任务超时")
+        return "PRD 清洗失败（timeout）：清洗任务超时，请拆分文档或重试（已提取的单页会自动复用缓存）。"
+    except Exception:
+        logger.exception("PRD cleaning pipeline failed")
+        active_item = "parse" if stage in {"preparing", "converting", "cleaning"} else "extract" if stage == "extracting" else "audit"
+        trace.record(active_item, status="error", detail="服务内部错误，请查看后端日志")
+        emit_progress(stage="failed", failed_stage=stage, detail="服务内部错误")
+        return "PRD 清洗失败（internal_error）：请查看后端日志后重试（已提取的单页会自动复用缓存）。"
 
 
 def _writer():
@@ -106,7 +641,7 @@ async def parse_prd(
         str,
         Field(description="会话已附加文档的 document_id；留空则使用当前会话的附件", max_length=64),
     ] = "",
-) -> str:
+) -> str | Command:
     """把 PRD 拆成逐页整页高清图与逐页文字，擦除重复水印、丢弃空白模板页，输出页面清单。
 
     只返回清单摘要和每页的图片/文字路径，不返回页面正文，也不生成图片描述。
@@ -156,7 +691,19 @@ async def parse_prd(
         dropped=manifest.dropped_count,
         reused=reused,
     )
-    return _manifest_brief(manifest, reused)
+    brief = _manifest_brief(manifest, reused)
+    # 把清洗任务信息写入图状态，供前端右侧工作台与 PrdContextMiddleware 实时读取
+    return Command(
+        update={
+            "prd_job": {
+                "job_id": manifest.job_id,
+                "manifest_path": str(prd_store.manifest_path(manifest.job_id)),
+                "clean_prd_path": str(prd_store.clean_prd_path(manifest.job_id)),
+                "issues_path": str(prd_store.issues_path(manifest.job_id)),
+            },
+            "messages": [ToolMessage(content=brief, tool_call_id=tool_call_id)],
+        }
+    )
 
 
 @tool

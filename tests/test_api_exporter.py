@@ -122,6 +122,103 @@ class ApiAndExporterTests(unittest.TestCase):
             manifest["file-entries"], {"content.json": {}, "metadata.json": {}}
         )
 
+    def test_update_test_suite_persists_and_reflects_in_exports(self):
+        suite = make_suite()
+        self.store.save_suite(suite)
+        updated_payload = {
+            "points": [
+                *suite.model_dump(mode="json")["points"],
+                {
+                    "id": "TP-002",
+                    "title": "手动补充测试点",
+                    "business_rule": "手机号验证码登录 60 秒内禁止重复发送",
+                    "scenario": "频繁点击发送验证码",
+                    "source_excerpt": "手动补充",
+                    "source_chunk": 1,
+                },
+            ],
+            "cases": [
+                *suite.model_dump(mode="json")["cases"],
+                {
+                    "id": "TC-002",
+                    "point_id": "TP-002",
+                    "title": "60秒内重复发送验证码被拦截",
+                    "priority": "P0",
+                    "category": "boundary",
+                    "preconditions": ["未登录且手机号有效"],
+                    "test_data": ["13800138000"],
+                    "steps": [
+                        {
+                            "action": "连续两次点击获取验证码按钮",
+                            "expected_result": "第二次请求被按钮倒计时拦截且返回 429 频率限制提示",
+                        }
+                    ],
+                    "assumptions": [],
+                },
+            ],
+            "open_questions": ["是否支持语音验证码兜底？", "  "],
+        }
+        with patch("case_agent.api.store", self.store):
+            res = self.client.put(
+                f"/test-suites/{suite.suite_id}",
+                json=updated_payload,
+            )
+            fetched = self.client.get(f"/test-suites/{suite.suite_id}")
+            xmind_res = self.client.get(
+                f"/test-suites/{suite.suite_id}/download?format=xmind"
+            )
+            xlsx_res = self.client.get(
+                f"/test-suites/{suite.suite_id}/download?format=xlsx"
+            )
+
+        self.assertEqual(res.status_code, 200, res.text)
+        body = res.json()
+        self.assertEqual(len(body["suite"]["points"]), 2)
+        self.assertEqual(len(body["suite"]["cases"]), 2)
+        self.assertEqual(body["suite"]["open_questions"], ["是否支持语音验证码兜底？"])
+        self.assertIn("quality_score", body["audit_summary"])
+        self.assertEqual(fetched.status_code, 200)
+        self.assertEqual(fetched.json()["cases"][1]["id"], "TC-002")
+
+        with zipfile.ZipFile(io.BytesIO(xmind_res.content)) as workbook:
+            content = json.loads(workbook.read("content.json"))
+        point_titles = [
+            item["title"] for item in content[0]["rootTopic"]["children"]["attached"]
+        ]
+        self.assertIn("TP-002 手动补充测试点", point_titles)
+
+        xlsx = load_workbook(io.BytesIO(xlsx_res.content))
+        self.assertEqual(xlsx["测试用例"]["A3"].value, "TC-002")
+
+    def test_update_test_suite_rejects_broken_point_reference_and_duplicates(self):
+        suite = make_suite()
+        self.store.save_suite(suite)
+        base = suite.model_dump(mode="json")
+
+        broken = {
+            "points": base["points"],
+            "cases": [{**base["cases"][0], "point_id": "TP-999"}],
+            "open_questions": [],
+        }
+        dup_case = {
+            "points": base["points"],
+            "cases": [base["cases"][0], base["cases"][0]],
+            "open_questions": [],
+        }
+        with patch("case_agent.api.store", self.store):
+            res_broken = self.client.put(f"/test-suites/{suite.suite_id}", json=broken)
+            res_dup = self.client.put(f"/test-suites/{suite.suite_id}", json=dup_case)
+            res_missing = self.client.put(
+                "/test-suites/suite_00000000000000000000000000000000",
+                json={"points": [], "cases": [], "open_questions": []},
+            )
+
+        self.assertEqual(res_broken.status_code, 400)
+        self.assertEqual(res_broken.json()["error"]["code"], "invalid_point_ref")
+        self.assertEqual(res_dup.status_code, 400)
+        self.assertEqual(res_dup.json()["error"]["code"], "duplicate_case_id")
+        self.assertEqual(res_missing.status_code, 404)
+
 
 if __name__ == "__main__":
     unittest.main()

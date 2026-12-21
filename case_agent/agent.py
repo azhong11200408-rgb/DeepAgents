@@ -2,15 +2,23 @@
 
 import os
 
-from deepagents import create_deep_agent
+from deepagents import FilesystemPermission, create_deep_agent
+from deepagents.backends import CompositeBackend, FilesystemBackend, StateBackend
 from deepagents.middleware.filesystem import FilesystemMiddleware
+from deepagents.middleware.skills import SkillsMiddleware
 from dotenv import load_dotenv
 from langchain_deepseek import ChatDeepSeek
 
-from case_agent.middleware import DocumentContextMiddleware
+from case_agent.middleware import DocumentContextMiddleware, ReloadEditedSkillsMiddleware
 from case_agent.prompts import AGENT_PROMPT
+from case_agent.services.skills_loader import BUILTIN_SKILLS_DIR, TEAM_SKILLS_DIR
 from case_agent.state import CaseAgentState
-from case_agent.tools import answer_document_question, generate_test_cases
+from case_agent.tools import (
+    answer_document_question,
+    audit_latest_suite,
+    generate_test_cases,
+    supplement_test_cases,
+)
 
 
 load_dotenv()
@@ -23,14 +31,59 @@ model = ChatDeepSeek(
     max_retries=2,
 )
 
+# Conversation files stay in per-thread state; skill libraries are mounted read-only
+# from disk (team skills are writable only after human approval).
+backend = CompositeBackend(
+    default=StateBackend(),
+    routes={
+        "/skills/builtin/": FilesystemBackend(
+            root_dir=BUILTIN_SKILLS_DIR,
+            virtual_mode=True,
+        ),
+        "/skills/team/": FilesystemBackend(
+            root_dir=TEAM_SKILLS_DIR,
+            virtual_mode=True,
+        ),
+    },
+)
+
+# Rule order matters: the first matching rule wins.
+permissions = [
+    FilesystemPermission(
+        operations=["write"],
+        paths=["/skills/builtin/**"],
+        mode="deny",
+    ),
+    FilesystemPermission(
+        operations=["write"],
+        paths=["/skills/team/**"],
+        mode="interrupt",
+    ),
+    FilesystemPermission(
+        operations=["write"],
+        paths=["/**"],
+        mode="deny",
+    ),
+]
+
 agent = create_deep_agent(
     model=model,
-    tools=[answer_document_question, generate_test_cases],
+    tools=[answer_document_question, generate_test_cases, supplement_test_cases],
     system_prompt=AGENT_PROMPT,
     state_schema=CaseAgentState,
+    backend=backend,
+    permissions=permissions,
     middleware=[
         DocumentContextMiddleware(),
-        # No filesystem writes or shell are needed for this use case.
-        FilesystemMiddleware(tools=["read_file"]),
+        ReloadEditedSkillsMiddleware(),
+        FilesystemMiddleware(
+            backend=backend,
+            tools=["read_file", "write_file", "edit_file"],
+        ),
+        SkillsMiddleware(
+            backend=backend,
+            sources=["/skills/builtin/", "/skills/team/"],
+            tools=[audit_latest_suite],
+        ),
     ],
 )

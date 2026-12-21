@@ -100,6 +100,8 @@ class DoclingPageClient:
             ocr_preset or os.getenv("DOCLING_OCR_PRESET", "rapidocr_zh")
         ).strip() or "rapidocr_zh"
         self.table_mode = (table_mode or os.getenv("PRD_TABLE_MODE", "fast")).strip() or "fast"
+        raw_table = os.getenv("PRD_DOCLING_TABLE_STRUCTURE", "false").strip().lower()
+        self.do_table_structure = raw_table not in {"0", "false", "no", "off"}
         self.poll_interval = poll_interval
         self.client = client
 
@@ -119,7 +121,7 @@ class DoclingPageClient:
             ("do_picture_description", (None, "false")),
             ("do_picture_classification", (None, "false")),
             ("do_chart_extraction", (None, "false")),
-            ("do_table_structure", (None, "true")),
+            ("do_table_structure", (None, "true" if self.do_table_structure else "false")),
             ("table_mode", (None, self.table_mode)),
             # 关键 2：导出每页完整高清整页图
             ("include_images", (None, "true")),
@@ -203,10 +205,15 @@ class DoclingPageClient:
             raise PrdCleanError("docling_invalid_response", "docling-serve 未返回任务 ID。", 502)
         status_path = f"/v1/status/poll/{quote(task_id, safe='')}"
         started = time.monotonic()
+        step = 0
         while task.get("task_status") in {"pending", "started"}:
             if time.monotonic() - started > self.timeout:
                 raise PrdCleanError("docling_timeout", "文档转换超时，请重试或拆分文档。", 504)
-            await asyncio.sleep(self.poll_interval)
+            if self.poll_interval > 0:
+                # 渐进式轮询：前几次更密以减少短文档尾延迟，长任务回落到 poll_interval
+                wait = min(self.poll_interval, 0.5 * (1.5**step))
+                await asyncio.sleep(wait)
+            step += 1
             task = await self._request(client, "GET", status_path)
         if task.get("task_status") != "success":
             raise PrdCleanError("docling_failed", "docling-serve 无法转换该文档。", 422)

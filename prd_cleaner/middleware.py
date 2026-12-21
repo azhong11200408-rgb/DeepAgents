@@ -102,11 +102,18 @@ class PageImageMiddleware(AgentMiddleware):
                 messages[index] = HumanMessage(content=text + notice)
                 return request.override(messages=messages)
             encoded = base64.b64encode(data).decode("ascii")
+            mime = (
+                "image/jpeg"
+                if data.startswith(b"\xff\xd8\xff")
+                else "image/webp"
+                if data.startswith(b"RIFF") and data[8:12] == b"WEBP"
+                else self.mime_type
+            )
             blocks = [
                 {"type": "text", "text": text},
                 {
                     "type": "image_url",
-                    "image_url": {"url": f"data:{self.mime_type};base64,{encoded}"},
+                    "image_url": {"url": f"data:{mime};base64,{encoded}"},
                 },
             ]
             messages[index] = HumanMessage(content=blocks)
@@ -142,8 +149,8 @@ class PrdContextMiddleware(AgentMiddleware):
             notice = (
                 "当前会话已附加 PRD 文档："
                 f"{document.get('filename')}（{document.get('size')} 字节，document_id 已保存）。\n"
-                "用户要求清洗 / 降噪 / 整理 PRD 时调用 parse_prd；"
-                "页图和页文字都很大，不要读取或复述，只向子智能体传路径。"
+                "用户要求清洗 / 降噪 / 整理 PRD / 输出疑点 / 提取页面结构树时，直接调用一次 clean_prd 工具；"
+                "不要自己读取页图或页文字，只基于工具返回的摘要向用户简洁汇报。"
             )
         else:
             notice = (

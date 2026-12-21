@@ -35,6 +35,7 @@ class PageEntry(StrictModel):
     text_path: str
     chars: Annotated[int, Field(ge=0)]
     pictures: Annotated[int, Field(ge=0)] = 0
+    has_visual: bool = True
     dropped: bool = False
     drop_reason: str | None = None
 
@@ -56,6 +57,7 @@ class PageManifest(StrictModel):
     job_id: str
     created_at: str
     document: ManifestDocument
+    converter: str = "docling"
     docling: dict[str, Any] = Field(default_factory=dict)
     page_count: Annotated[int, Field(ge=0)]
     kept_count: Annotated[int, Field(ge=0)]

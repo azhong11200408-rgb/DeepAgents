@@ -17,6 +17,21 @@ def _md(value: object) -> str:
     return str(value or "").replace("|", "\\|").replace("\r", "").replace("\n", "<br>")
 
 
+# 统一的测试类型中文标签：xlsx / markdown / xmind 共用
+CATEGORY_LABELS = {
+    "positive": "正向",
+    "negative": "反向",
+    "boundary": "边界",
+    "permission": "权限",
+    "exception": "异常",
+    "state_transition": "状态转换",
+}
+
+
+def category_label(category: str) -> str:
+    return CATEGORY_LABELS.get(category, category)
+
+
 def suite_to_markdown(suite: TestSuite) -> str:
     lines = [
         f"# {suite.title} - 测试用例",
@@ -26,6 +41,8 @@ def suite_to_markdown(suite: TestSuite) -> str:
         f"- 待澄清问题：{len(suite.open_questions)}",
         f"- 生成时间：{suite.generated_at}",
     ]
+    if suite.applied_skills:
+        lines.append(f"- 生效技能：{'、'.join(suite.applied_skills)}")
     if suite.focus:
         lines.append(f"- 生成侧重点：{suite.focus}")
     lines.extend(["", "## 测试点", ""])
@@ -50,7 +67,7 @@ def suite_to_markdown(suite: TestSuite) -> str:
                 "",
                 f"- 所属测试点：{case.point_id}",
                 f"- 优先级：{case.priority}",
-                f"- 类型：{case.category}",
+                f"- 类型：{category_label(case.category)}",
                 f"- 前置条件：{'；'.join(case.preconditions)}",
                 f"- 测试数据：{'；'.join(case.test_data) if case.test_data else '无'}",
                 "",
@@ -73,14 +90,7 @@ def suite_to_markdown(suite: TestSuite) -> str:
 
 def suite_to_xmind(suite: TestSuite) -> bytes:
     """Build an XMind Zen / 2024+ workbook using only the standard library."""
-    category_labels = {
-        "positive": "正向",
-        "negative": "反向",
-        "boundary": "边界",
-        "permission": "权限",
-        "exception": "异常",
-        "state_transition": "状态转换",
-    }
+    category_labels = CATEGORY_LABELS
     priority_markers = {"P0": 1, "P1": 2, "P2": 3, "P3": 4}
 
     def topic(title: str, notes: str = "") -> dict:
@@ -205,7 +215,7 @@ def suite_to_xlsx(suite: TestSuite) -> bytes:
                 case.point_id,
                 case.title,
                 case.priority,
-                case.category,
+                category_label(case.category),
                 "\n".join(case.preconditions),
                 "\n".join(case.test_data),
                 steps,

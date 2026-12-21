@@ -33,6 +33,7 @@ from prd_cleaner.prompts import (
 from prd_cleaner.schemas import PageCard
 from prd_cleaner.state import PrdCleanState
 from prd_cleaner.tools import (
+    clean_prd,
     list_page_cards,
     parse_prd,
     read_page_cards,
@@ -89,6 +90,12 @@ def vision_model() -> ChatOpenAI:
     }
     if base_url:
         kwargs["base_url"] = base_url
+    flag = os.getenv("PRD_VISION_DISABLE_THINKING", "auto").strip().lower()
+    haystack = f"{model} {base_url or ''}".lower()
+    if flag in {"1", "true", "yes", "on"} or (
+        flag == "auto" and any(hint in haystack for hint in ("qwen", "omni", "aliyuncs", "dashscope", "glm"))
+    ):
+        kwargs["extra_body"] = {"enable_thinking": False}
     return ChatOpenAI(**kwargs)
 
 
@@ -127,18 +134,22 @@ def build_subagents(model: ChatOpenAI) -> list[SubAgent]:
 
 
 def build_agent(model=None, vision=None):
-    """Compile the graph. ``model`` / ``vision`` are injectable for tests."""
+    """Compile the high-throughput PRD cleaning graph.
+
+    ``clean_prd`` executes Stage 1 (local PyMuPDF / Office fast split), Stage 2
+    (bounded asyncio concurrent extraction with text fast-path), and Stage 3
+    (zero-roundtrip parallel / Map-Reduce audit) natively inside one tool call.
+    ``vision`` is accepted for test compatibility.
+    """
+    _ = vision
     model = model or audit_model()
-    vision = vision or vision_model()
     return create_deep_agent(
         model=model,
-        tools=[parse_prd],
-        subagents=build_subagents(vision),
+        tools=[clean_prd],
         middleware=[
             PrdContextMiddleware(),
             # No shell, no state-backed file writes: everything goes through tools.
             FilesystemMiddleware(tools=["read_file"]),
-            PageCardSinkMiddleware(),
         ],
         system_prompt=MAIN_PROMPT,
         state_schema=PrdCleanState,

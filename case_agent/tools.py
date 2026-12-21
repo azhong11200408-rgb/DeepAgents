@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 import time
@@ -21,16 +22,38 @@ from case_agent.services.generator import (
     PRIORITY_ORDER,
     answer_question,
     generate_suite,
+    supplement_suite,
     summarize_case_distribution,
 )
 from case_agent.services.parser import DocumentParser
+from case_agent.services.skills_loader import (
+    list_available_skills,
+    load_skill_guidance,
+)
 from case_agent.services.storage import DocumentStore
+from case_agent.services.suite_auditor import audit_test_suite
 
 
 logger = logging.getLogger(__name__)
 store = DocumentStore()
-GENERATE_TIMEOUT_SECONDS = 1800
-QA_TIMEOUT_SECONDS = 900
+
+
+def _env_seconds(name: str, default: int) -> int:
+    """Read a timeout in seconds from the environment; invalid values fall back to the default."""
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        return default
+    return max(60, min(7200, value))
+
+
+# 大文档会先解析（可能数分钟）再分块并发生成，整体耗时会明显拉长，
+# 因此默认放宽到 60 分钟，并允许用环境变量按需调整。
+GENERATE_TIMEOUT_SECONDS = _env_seconds("CASE_GENERATE_TIMEOUT_SECONDS", 3600)
+QA_TIMEOUT_SECONDS = _env_seconds("CASE_QA_TIMEOUT_SECONDS", 1800)
 _parse_locks: dict[str, asyncio.Lock] = {}
 
 _STAGE_SPECS = (
@@ -163,6 +186,7 @@ class _GenerationTrace:
         self,
         item_id: str,
         *,
+        kind: str | None = None,
         status: str = "done",
         title: str | None = None,
         detail: str | None = None,
@@ -170,6 +194,7 @@ class _GenerationTrace:
     ) -> None:
         self.record_activity(
             item_id,
+            kind=kind,
             title=title,
             status=status,
             detail=detail,
@@ -210,7 +235,9 @@ class _GenerationTrace:
         if total is not None:
             stage["total"] = max(int(total), 0)
         current = max(int(current), 0)
-        stage["current"] = min(current, stage["total"]) if stage["total"] else current
+        capped = min(current, stage["total"]) if stage["total"] else current
+        # 并发回调乱序到达时只允许单调递增，避免进度回退
+        stage["current"] = max(stage["current"], capped)
 
     def finish_stage(
         self,
@@ -372,7 +399,44 @@ class _GenerationTrace:
         )
 
 
-def _summary(suite) -> str:
+def _skill_labels(skill_names: list[str]) -> str:
+    display_names = {
+        skill["name"]: skill.get("display_name") or skill["name"]
+        for skill in list_available_skills()
+    }
+    return "、".join(display_names.get(name, name) for name in skill_names)
+
+
+def audit_summary(audit: dict) -> dict:
+    """Lightweight quality summary attached to the suite artifact for the frontend badge."""
+    return {
+        "quality_score": int(audit["quality_score"]),
+        "vague_expectation_case_count": int(audit["vague_expectation_case_count"]),
+        "duplicate_pair_count": int(audit["duplicate_pair_count"]),
+        "positive_only_count": len(audit["positive_only_point_ids"]),
+        "priority_status": audit["priority_health"]["status"],
+    }
+
+
+def _suite_artifact(suite, trace: "_GenerationTrace", audit: dict | None = None) -> dict:
+    artifact = {
+        "type": "test_case_suite",
+        "suite_id": suite.suite_id,
+        "title": suite.title,
+        "point_count": len(suite.points),
+        "case_count": len(suite.cases),
+        "question_count": len(suite.open_questions),
+        "applied_skills": list(suite.applied_skills),
+        "timeline": trace.timeline(),
+        "total_elapsed_ms": trace.elapsed_ms(),
+        "distribution": trace.distribution(),
+    }
+    if audit is not None:
+        artifact["audit_summary"] = audit_summary(audit)
+    return artifact
+
+
+def _summary(suite, audit: dict | None = None) -> str:
     priority_counts, category_counts = summarize_case_distribution(suite.cases)
     priority_text = " / ".join(
         f"{priority} {priority_counts[priority]}" for priority in PRIORITY_ORDER
@@ -383,10 +447,17 @@ def _summary(suite) -> str:
     )
     lines = [
         f"文档《{suite.title}》已生成 {len(suite.points)} 个测试点、"
-        f"{len(suite.cases)} 条测试用例，待澄清问题 {len(suite.open_questions)} 个。",
-        f"优先级分布：{priority_text}",
-        f"测试类型分布：{category_text}",
+        f"{len(suite.cases)} 条测试用例，待澄清问题 {len(suite.open_questions)} 个。"
     ]
+    if audit is not None:
+        lines.append(
+            f"质量分 {audit['quality_score']}/100：模糊预期 {audit['vague_expectation_case_count']} 条、"
+            f"疑似重复 {audit['duplicate_pair_count']} 对、单点覆盖缺口 {len(audit['positive_only_point_ids'])} 个、"
+            f"优先级健康度 {audit['priority_health']['status']}。"
+        )
+    lines.extend([f"优先级分布：{priority_text}", f"测试类型分布：{category_text}"])
+    if suite.applied_skills:
+        lines.append(f"生效技能：{_skill_labels(suite.applied_skills)}")
     if suite.open_questions:
         lines.extend(["", "重点待澄清问题："])
         lines.extend(f"- {question}" for question in suite.open_questions[:5])
@@ -458,6 +529,131 @@ async def _load_parsed_document(
     return metadata, parsed
 
 
+# --------------------------------------------------------------------------- #
+# 共享：把 generator 的进度事件翻译成时间线节点（generate / supplement 复用）
+# --------------------------------------------------------------------------- #
+async def _relay_generation_progress(
+    trace: "_GenerationTrace",
+    report: Callable[[str], None],
+    event: dict,
+) -> None:
+    event_stage = event["stage"]
+    status = event.get("status", "running")
+    current = int(event.get("current") or 0)
+    total = int(event.get("total") or 0)
+    report(event_stage, current=event.get("current"), total=event.get("total"))
+
+    if event_stage == "analyzing":
+        trace.set_counts(
+            point_count=event.get("point_count", trace.point_count),
+            question_count=event.get("question_count", trace.question_count),
+        )
+        if status == "done":
+            # 并发模式下最后完成的分段下标由 segment 给出；单分段时即 current
+            segment = int(event.get("segment") or current or total or 1)
+            added = int(event.get("points_added") or 0)
+            questions_added = int(event.get("questions_added") or 0)
+            if total > 1:
+                added = int(event.get("segment_points_added") or 0)
+                questions_added = int(event.get("segment_questions_added") or 0)
+            if added > 0:
+                badge = {"text": f"+{added} 测试点", "tone": "added"}
+            elif questions_added > 0:
+                badge = {"text": f"+{questions_added} 待澄清", "tone": "warn"}
+            else:
+                badge = None
+            trace.finish_activity(
+                f"analyze-{segment}",
+                kind="analyze",
+                title=f"提取测试点（分段 {segment}/{total}）",
+                detail=(
+                    f"累计 {trace.point_count} 个测试点、"
+                    f"{trace.question_count} 个待澄清问题"
+                ),
+                badge=badge,
+            )
+            trace.finish_stage("analyze", current=current or total, total=total)
+        elif "segment" in event:
+            # 某个分段刚完成（current 为共享已完成计数器，单调递增）
+            segment = int(event.get("segment") or 0)
+            added = int(event.get("points_added") or 0)
+            questions_added = int(event.get("questions_added") or 0)
+            if added > 0:
+                badge = {"text": f"+{added} 测试点", "tone": "added"}
+            elif questions_added > 0:
+                badge = {"text": f"+{questions_added} 待澄清", "tone": "warn"}
+            else:
+                badge = None
+            trace.finish_activity(
+                f"analyze-{segment}",
+                kind="analyze",
+                title=f"提取测试点（分段 {segment}/{total}）",
+                detail=(
+                    f"累计 {trace.point_count} 个测试点、"
+                    f"{trace.question_count} 个待澄清问题"
+                ),
+                badge=badge,
+            )
+            trace.start_stage("analyze", current=current, total=total)
+        else:
+            trace.record_activity(
+                f"analyze-{current + 1}",
+                kind="analyze",
+                title=f"提取测试点（分段 {current + 1}/{total}）",
+                status="running",
+                detail=f"正在阅读第 {current + 1}/{total} 段需求",
+            )
+            trace.start_stage("analyze", current=current, total=total)
+
+    elif event_stage == "generating":
+        trace.set_counts(
+            case_count=event.get("case_count", trace.case_count),
+            priority_counts=event.get("priority_counts"),
+            category_counts=event.get("category_counts"),
+        )
+        if status == "done":
+            batch = int(event.get("batch") or current or total or 1)
+            added = int(event.get("cases_added") or 0)
+            if total > 1:
+                added = int(event.get("segment_cases_added") or 0)
+            badge = (
+                {"text": f"+{added} 用例", "tone": "added"} if added > 0 else None
+            )
+            trace.finish_activity(
+                f"generate-{batch}",
+                kind="generate",
+                title=f"生成测试用例（批次 {batch}/{total}）",
+                detail=f"累计生成 {trace.case_count} 条测试用例",
+                badge=badge,
+            )
+            trace.finish_stage("generate", current=current or total, total=total)
+        elif "batch" in event:
+            batch = int(event.get("batch") or 0)
+            added = int(event.get("cases_added") or 0)
+            badge = (
+                {"text": f"+{added} 用例", "tone": "added"} if added > 0 else None
+            )
+            trace.finish_activity(
+                f"generate-{batch}",
+                kind="generate",
+                title=f"生成测试用例（批次 {batch}/{total}）",
+                detail=f"累计生成 {trace.case_count} 条测试用例",
+                badge=badge,
+            )
+            trace.start_stage("generate", current=current, total=total)
+        else:
+            trace.record_activity(
+                f"generate-{current + 1}",
+                kind="generate",
+                title=f"生成测试用例（批次 {current + 1}/{total}）",
+                status="running",
+                detail=f"正在为第 {current + 1}/{total} 批测试点编写用例",
+            )
+            trace.start_stage("generate", current=current, total=total)
+
+    trace.emit_distribution()
+
+
 @tool(response_format="content_and_artifact")
 async def generate_test_cases(
     tool_call_id: Annotated[str, InjectedToolCallId],
@@ -467,6 +663,16 @@ async def generate_test_cases(
         Field(description="用户额外关注的业务模块或用例类型，不超过 2000 字；无则留空", max_length=2000),
     ] = "",
     locale: Annotated[Literal["zh", "en"], Field(description="用例输出语言")] = "zh",
+    skill_names: Annotated[
+        list[str],
+        Field(
+            description=(
+                "本次已阅读或匹配激活的 QA 生成类技能名称列表（最多 3 个，如 "
+                "['qa-test-design-core', 'qa-mobile-app']）；不传则仅用通用规则"
+            ),
+            max_length=8,
+        ),
+    ] = [],
 ) -> tuple[str, dict | None]:
     """根据当前会话已上传的需求文档生成测试点、手工测试用例和待澄清问题。
 
@@ -501,84 +707,10 @@ async def generate_test_cases(
 
     async def generation_progress(event: dict) -> None:
         nonlocal stage
-        event_stage = event["stage"]
-        stage = event_stage
-        status = event.get("status", "running")
-        current = int(event.get("current") or 0)
-        total = int(event.get("total") or 0)
-        report(event_stage, current=event.get("current"), total=event.get("total"))
+        if event["stage"] in {"analyzing", "generating"}:
+            stage = event["stage"]
+        await _relay_generation_progress(trace, report, event)
 
-        if event_stage == "analyzing":
-            trace.set_counts(
-                point_count=event.get("point_count", trace.point_count),
-                question_count=event.get("question_count", trace.question_count),
-            )
-            item_id = f"analyze-{current}"
-            title = f"提取测试点（分段 {current}/{total}）"
-            if status == "done":
-                added = int(event.get("points_added") or 0)
-                questions_added = int(event.get("questions_added") or 0)
-                if added > 0:
-                    badge = {"text": f"+{added} 测试点", "tone": "added"}
-                elif questions_added > 0:
-                    badge = {"text": f"+{questions_added} 待澄清", "tone": "warn"}
-                else:
-                    badge = None
-                trace.finish_activity(
-                    item_id,
-                    detail=(
-                        f"累计 {trace.point_count} 个测试点、"
-                        f"{trace.question_count} 个待澄清问题"
-                    ),
-                    badge=badge,
-                )
-                if total > 0 and current >= total:
-                    trace.finish_stage("analyze", current=current, total=total)
-                else:
-                    trace.start_stage("analyze", current=current, total=total)
-            else:
-                trace.record_activity(
-                    item_id,
-                    kind="analyze",
-                    title=title,
-                    status="running",
-                    detail=f"正在阅读第 {current}/{total} 段需求",
-                )
-                trace.start_stage("analyze", current=max(current - 1, 0), total=total)
-
-        elif event_stage == "generating":
-            trace.set_counts(
-                case_count=event.get("case_count", trace.case_count),
-                priority_counts=event.get("priority_counts"),
-                category_counts=event.get("category_counts"),
-            )
-            item_id = f"generate-{current}"
-            title = f"生成测试用例（批次 {current}/{total}）"
-            if status == "done":
-                added = int(event.get("cases_added") or 0)
-                badge = (
-                    {"text": f"+{added} 用例", "tone": "added"} if added > 0 else None
-                )
-                trace.finish_activity(
-                    item_id,
-                    detail=f"累计生成 {trace.case_count} 条测试用例",
-                    badge=badge,
-                )
-                if total > 0 and current >= total:
-                    trace.finish_stage("generate", current=current, total=total)
-                else:
-                    trace.start_stage("generate", current=current, total=total)
-            else:
-                trace.record_activity(
-                    item_id,
-                    kind="generate",
-                    title=title,
-                    status="running",
-                    detail=f"正在为第 {current}/{total} 批测试点编写用例",
-                )
-                trace.start_stage("generate", current=max(current - 1, 0), total=total)
-
-        trace.emit_distribution()
 
     trace.record_activity(
         "plan",
@@ -594,6 +726,21 @@ async def generate_test_cases(
         trace.emit_distribution()
         report("failed", failed_stage=stage)
         return "当前会话没有附加文档，请引导用户先上传需求文档。", None
+
+    guidance = load_skill_guidance(skill_names)
+    if guidance.applied_skills:
+        labels = "、".join(
+            guidance.display_names.get(name, name) for name in guidance.applied_skills
+        )
+        trace.record_activity(
+            "skills",
+            kind="thinking",
+            title=f"已加载 QA 技能（{len(guidance.applied_skills)} 个）",
+            status="done",
+            detail=labels,
+            badge={"text": "技能增强", "tone": "added"},
+        )
+        trace.emit_distribution()
 
     focus_text = focus.strip()
     language_label = "简体中文" if locale == "zh" else "English"
@@ -666,6 +813,7 @@ async def generate_test_cases(
                 locale=locale,
                 focus=focus_text,
                 progress=generation_progress,
+                skill_guidance=guidance,
             )
             trace.apply_suite(suite)
             trace.emit_distribution()
@@ -682,42 +830,220 @@ async def generate_test_cases(
             trace.start_stage("save", current=0, total=1)
             trace.emit_distribution()
             store.save_suite(suite)
+            # 生成完 0 成本顺手做一次确定性质量体检，把轻量摘要挂到 artifact
+            audit = audit_test_suite(suite)
             trace.finish_activity(
                 "save",
                 detail=(
                     f"已保存 {len(suite.points)} 个测试点、{len(suite.cases)} 条测试用例，"
-                    "可预览并导出 Excel、JSON 或 Markdown"
+                    f"质量分 {audit['quality_score']}，可预览并导出 Excel、JSON 或 Markdown"
                 ),
+                badge={"text": f"质量分 {audit['quality_score']}", "tone": "added"},
             )
             trace.finish_stage("save", current=1, total=1)
             trace.emit_distribution()
         stage = "complete"
         report(stage)
-        artifact = {
-            "type": "test_case_suite",
-            "suite_id": suite.suite_id,
-            "title": suite.title,
-            "point_count": len(suite.points),
-            "case_count": len(suite.cases),
-            "question_count": len(suite.open_questions),
-            "timeline": trace.timeline(),
-            "total_elapsed_ms": trace.elapsed_ms(),
-            "distribution": trace.distribution(),
-        }
-        return _summary(suite), artifact
+        artifact = _suite_artifact(suite, trace, audit)
+        return _summary(suite, audit), artifact
     except CaseAgentError as exc:
         fail_trace(exc.message)
         report("failed", failed_stage=stage)
         return f"生成失败（{exc.code}）：{exc.message}", None
     except TimeoutError:
-        fail_trace("文档处理超时，请按业务模块拆分后重试。")
+        fail_trace("文档处理超时：文档较大或模型响应较慢，可缩小范围后重试。")
         report("failed", failed_stage=stage)
-        return "生成失败（job_timeout）：文档处理超时，请按业务模块拆分后重试。", None
+        return "生成失败（job_timeout）：文档处理超时：文档较大或模型响应较慢，可缩小范围后重试。", None
     except Exception:
         logger.exception("Test case generation failed")
         fail_trace("服务内部处理失败，请查看后端日志后重试。")
         report("failed", failed_stage=stage)
         return "生成失败（internal_error）：服务内部处理失败，请查看后端日志后重试。", None
+
+
+@tool(response_format="content_and_artifact")
+async def supplement_test_cases(
+    tool_call_id: Annotated[str, InjectedToolCallId],
+    runtime: ToolRuntime,
+    target_point_ids: Annotated[
+        list[str],
+        Field(description="要补充用例的既有测试点 ID 列表（如 ['TP-003']）；留空则按 focus 补充新测试点", max_length=20),
+    ] = [],
+    focus: Annotated[
+        str,
+        Field(description="补充关注点：要补漏的边界/异常场景、已确认的疑点或业务模块；target_point_ids 为空时必填", max_length=2000),
+    ] = "",
+    suite_id: Annotated[str, Field(description="要补充的套件 ID；留空自动取当前会话最新套件", max_length=64)] = "",
+    locale: Annotated[Literal["zh", "en"], Field(description="用例输出语言")] = "zh",
+    skill_names: Annotated[
+        list[str],
+        Field(description="本次启用的 QA 生成类技能名称列表（最多 3 个）", max_length=8),
+    ] = [],
+) -> tuple[str, dict | None]:
+    """在既有测试套件上增量补充测试用例并合并保存为新版本，原套件文件保持不变。
+
+    当用户针对既有套件要求「补充某测试点用例 / 按已确认疑点补漏 / 补某类边界异常场景」时调用本工具，
+    而不是全量重跑 generate_test_cases。指定 target_point_ids 时只为这些测试点追加用例；
+    否则围绕 focus 从文档中补充新测试点及其用例。
+    """
+    try:
+        writer = get_stream_writer()
+    except (RuntimeError, KeyError):
+        writer = lambda _: None
+
+    trace = _GenerationTrace(writer, tool_call_id)
+    stage = "preparing"
+
+    def report(stage_name: str, **details) -> None:
+        writer({"type": "test_case_progress", "tool_call_id": tool_call_id, "stage": stage_name, **details})
+
+    def fail_trace(detail: str) -> None:
+        stage_id = _PROGRESS_STAGE_IDS.get(stage)
+        if stage_id:
+            trace.fail_stage(stage_id, detail=detail)
+        else:
+            trace.fail_activity("plan", detail=detail)
+        trace.emit_distribution()
+
+    trace.record_activity("plan", kind="thinking", title="分析增量补漏需求", status="running")
+    trace.emit_distribution()
+
+    document = runtime.state.get("active_document")
+    resolved_suite_id = (suite_id or "").strip() or _latest_suite_id(runtime)
+    try:
+        base_suite = store.get_suite(resolved_suite_id) if resolved_suite_id else None
+    except CaseAgentError as exc:
+        base_suite = None
+        if suite_id.strip():
+            trace.fail_activity("plan", detail=exc.message)
+            trace.emit_distribution()
+            report("failed", failed_stage=stage)
+            return f"补漏失败（{exc.code}）：找不到指定套件，请先生成测试用例。", None
+    if base_suite is None:
+        trace.fail_activity("plan", detail="当前会话没有可补充的测试套件")
+        trace.emit_distribution()
+        report("failed", failed_stage=stage)
+        return "当前会话还没有测试套件，请先基于需求文档生成测试用例，再进行增量补漏。", None
+    if not document:
+        trace.fail_activity("plan", detail="当前会话没有附加文档")
+        trace.emit_distribution()
+        report("failed", failed_stage=stage)
+        return "当前会话没有附加需求文档，无法解析原文依据，请先上传文档。", None
+
+    guidance = load_skill_guidance(skill_names)
+    if guidance.applied_skills:
+        labels = "、".join(guidance.display_names.get(name, name) for name in guidance.applied_skills)
+        trace.record_activity(
+            "skills",
+            kind="thinking",
+            title=f"已加载 QA 技能（{len(guidance.applied_skills)} 个）",
+            status="done",
+            detail=labels,
+            badge={"text": "技能增强", "tone": "added"},
+        )
+        trace.emit_distribution()
+
+    targets = [item.strip() for item in target_point_ids if isinstance(item, str) and item.strip()]
+    trace.finish_activity(
+        "plan",
+        detail=(
+            f"基线套件 {base_suite.suite_id} · "
+            + (f"为 {len(targets)} 个测试点补充用例" if targets else f"围绕「{focus.strip()}」补充新测试点")
+        ),
+    )
+    trace.emit_distribution()
+
+    document_id = document.get("document_id", "")
+    try:
+        async with asyncio.timeout(GENERATE_TIMEOUT_SECONDS):
+            stage = "parsing"
+            trace.record_activity("parse", kind="parse", title="读取已解析文档", status="running", detail="正在准备原文依据")
+            trace.start_stage("parse", current=0, total=1)
+            trace.emit_distribution()
+            metadata, parsed = await _load_parsed_document(document_id)
+            trace.finish_activity("parse", detail="文档原文已就绪")
+            trace.finish_stage("parse", current=1, total=1)
+            trace.emit_distribution()
+
+            stage = "analyzing"
+            report(stage)
+
+            async def generation_progress(event: dict) -> None:
+                nonlocal stage
+                if event["stage"] in {"analyzing", "generating"}:
+                    stage = event["stage"]
+                await _relay_generation_progress(trace, report, event)
+
+            if targets:
+                # 只为指定测试点补用例时没有分析阶段，直接把 analyze 标记为完成
+                trace.record_activity(
+                    "analyze-targets",
+                    kind="analyze",
+                    title=f"定位 {len(targets)} 个目标测试点",
+                    status="done",
+                    badge={"text": f"{len(targets)} 个测试点", "tone": "neutral"},
+                )
+                trace.finish_stage("analyze", current=1, total=1)
+                trace.emit_distribution()
+                event_filter = lambda event: event["stage"] != "analyzing"  # noqa: E731
+            else:
+                event_filter = lambda event: True  # noqa: E731
+
+            async def filtered_progress(event: dict) -> None:
+                if event_filter(event):
+                    await generation_progress(event)
+
+            suite = await supplement_suite(
+                base_suite,
+                parsed_document=parsed,
+                target_point_ids=targets,
+                focus=focus.strip(),
+                suite_id=store.new_suite_id(),
+                model_id=os.getenv("DEEPSEEK_MODEL", "deepseek-chat"),
+                locale=locale,
+                skill_guidance=guidance,
+                progress=filtered_progress,
+            )
+            trace.apply_suite(suite)
+            trace.emit_distribution()
+
+            stage = "saving"
+            report(stage)
+            trace.record_activity("save", kind="save", title="保存合并后的测试套件", status="running", detail="正在保存新版本")
+            trace.start_stage("save", current=0, total=1)
+            trace.emit_distribution()
+            store.save_suite(suite)
+            audit = audit_test_suite(suite)
+            trace.finish_activity(
+                "save",
+                detail=f"新增 {len(suite.cases) - len(base_suite.cases)} 条用例，质量分 {audit['quality_score']}，原套件保持不变",
+                badge={"text": f"质量分 {audit['quality_score']}", "tone": "added"},
+            )
+            trace.finish_stage("save", current=1, total=1)
+            trace.emit_distribution()
+        stage = "complete"
+        report(stage)
+        added_points = len(suite.points) - len(base_suite.points)
+        added_cases = len(suite.cases) - len(base_suite.cases)
+        summary = (
+            f"已在基线套件上增量补漏：新增 {added_points} 个测试点、{added_cases} 条测试用例，"
+            f"合并后共 {len(suite.points)} 个测试点、{len(suite.cases)} 条用例（新套件 {suite.suite_id}，原套件保持不变）。\n"
+            + _summary(suite, audit)
+        )
+        return summary, _suite_artifact(suite, trace, audit)
+    except CaseAgentError as exc:
+        fail_trace(exc.message)
+        report("failed", failed_stage=stage)
+        return f"补漏失败（{exc.code}）：{exc.message}", None
+    except TimeoutError:
+        fail_trace("文档处理超时，请按业务模块拆分后重试。")
+        report("failed", failed_stage=stage)
+        return "补漏失败（job_timeout）：文档处理超时，请缩小补漏范围后重试。", None
+    except Exception:
+        logger.exception("Test case supplementation failed")
+        fail_trace("服务内部处理失败，请查看后端日志后重试。")
+        report("failed", failed_stage=stage)
+        return "补漏失败（internal_error）：服务内部处理失败，请查看后端日志后重试。", None
 
 
 @tool
@@ -798,3 +1124,68 @@ async def answer_document_question(
         logger.exception("Document question answering failed")
         report("failed", failed_stage=stage, detail="服务内部处理失败")
         return "文档问答失败（internal_error）：服务内部处理失败，请查看后端日志后重试。"
+
+
+def _latest_suite_id(runtime: ToolRuntime) -> str:
+    messages = runtime.state.get("messages") or []
+    for message in reversed(messages):
+        if getattr(message, "type", None) != "tool":
+            continue
+        artifact = getattr(message, "artifact", None)
+        if not isinstance(artifact, dict) or artifact.get("type") != "test_case_suite":
+            continue
+        suite_id = artifact.get("suite_id")
+        if isinstance(suite_id, str) and suite_id.strip():
+            return suite_id.strip()
+    return ""
+
+
+@tool
+def audit_latest_suite(runtime: ToolRuntime, suite_id: str = "") -> str:
+    """对测试套件执行确定性的静态质量体检并返回 JSON 报告。
+
+    报告包含：测试点/用例规模、优先级与类别分布、待澄清问题、模糊预期精确位置、
+    重复用例对、单点覆盖缺口（仅有 positive 的测试点）、空测试数据与假设标注占比、
+    综合质量分（0–100）与 top_findings 摘要。
+    suite_id 留空时自动定位当前会话最近一次生成的测试套件。
+    仅由 qa-suite-review 与 qa-test-report 技能按需解锁调用。
+    """
+    resolved = (suite_id or "").strip() or _latest_suite_id(runtime)
+    if not resolved:
+        return "当前会话尚未生成测试套件。请先基于需求文档生成测试套件，或提供要评审的测试套件 ID。"
+    try:
+        suite = store.get_suite(resolved)
+    except CaseAgentError as exc:
+        return f"无法读取测试套件 {resolved}（{exc.code}）：{exc.message}"
+    audit = audit_test_suite(suite)
+    payload = {
+        "suite_id": audit["suite_id"],
+        "title": audit["title"],
+        "generated_at": audit["generated_at"],
+        "applied_skills": audit["applied_skills"],
+        "point_count": audit["point_count"],
+        "case_count": audit["case_count"],
+        "question_count": audit["question_count"],
+        "priority_counts": audit["priority_counts"],
+        "priority_ratios": audit["priority_ratios"],
+        "category_counts": audit["category_counts"],
+        "category_ratios": audit["category_ratios"],
+        "open_questions": audit["open_questions"],
+        "quality_score": audit["quality_score"],
+        "priority_health": audit["priority_health"],
+        "vague_expectation_count": audit["vague_expectation_count"],
+        "vague_expectation_case_count": audit["vague_expectation_case_count"],
+        "vague_expectation_rate": audit["vague_expectation_rate"],
+        "vague_examples": audit["vague_expectations"][:12],
+        "duplicate_pair_count": audit["duplicate_pair_count"],
+        "duplicate_examples": audit["duplicate_pairs"][:10],
+        "duplicate_clusters": audit["duplicate_clusters"],
+        "positive_only_point_ids": audit["positive_only_point_ids"],
+        "uncovered_point_ids": audit["uncovered_point_ids"],
+        "empty_test_data_count": audit["empty_test_data_count"],
+        "empty_test_data_rate": audit["empty_test_data_rate"],
+        "assumption_case_count": audit["assumption_case_count"],
+        "assumption_case_rate": audit["assumption_case_rate"],
+        "top_findings": audit["top_findings"][:10],
+    }
+    return json.dumps(payload, ensure_ascii=False, indent=2)

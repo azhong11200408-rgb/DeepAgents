@@ -487,5 +487,351 @@ class _FakeRequest:
         return _FakeRequest(kwargs.get("messages", self.messages))
 
 
+def _build_real_sample_pdf() -> bytes:
+    """Build a tiny multi-page PDF with text-only and vector-diagram pages."""
+    import pymupdf
+
+    with pymupdf.open() as doc:
+        # Page 1: pure text + repeated watermark
+        p1 = doc.new_page()
+        p1.insert_text((72, 72), "Section 1 Login Specification", fontsize=16)
+        p1.insert_text((72, 110), "Users enter phone number and verification code to sign in.", fontsize=11)
+        p1.insert_text((72, 130), "Lock account for 30 minutes after five consecutive failures.", fontsize=11)
+        p1.insert_text((72, 800), "CONFIDENTIAL WATERMARK", fontsize=9)
+
+        # Page 2: vector diagram (diagonal arrows + curve) + repeated watermark
+        p2 = doc.new_page()
+        p2.insert_text((72, 72), "Section 2 Prototype Flow", fontsize=16)
+        p2.insert_text((72, 110), "Tap submit button to jump to confirmation page.", fontsize=11)
+        shape = p2.new_shape()
+        shape.draw_line(pymupdf.Point(100, 200), pymupdf.Point(250, 320))
+        shape.draw_line(pymupdf.Point(250, 320), pymupdf.Point(340, 210))
+        shape.draw_bezier(
+            pymupdf.Point(100, 350),
+            pymupdf.Point(160, 420),
+            pymupdf.Point(240, 420),
+            pymupdf.Point(300, 350),
+        )
+        shape.finish(color=(0, 0, 0), width=1.5)
+        shape.commit()
+        p2.insert_text((72, 800), "CONFIDENTIAL WATERMARK", fontsize=9)
+
+        # Page 3: pure text + repeated watermark
+        p3 = doc.new_page()
+        p3.insert_text((72, 72), "Section 3 Error Codes", fontsize=16)
+        p3.insert_text((72, 110), "Code 4001 indicates expired SMS token and requires resend.", fontsize=11)
+        p3.insert_text((72, 800), "CONFIDENTIAL WATERMARK", fontsize=9)
+
+        # Page 4: blank page (should be dropped without rendering image)
+        doc.new_page()
+        return doc.tobytes()
+
+
+class LocalParserTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.store = PrdStore(self.temporary.name)
+
+    def tearDown(self):
+        self.temporary.cleanup()
+
+    async def test_local_pdf_splitter_detects_visual_pages_strips_watermarks_and_outputs_jpeg(self):
+        pdf_bytes = _build_real_sample_pdf()
+        manifest, reused = await prepare_job(
+            store=self.store,
+            filename="sample.pdf",
+            content=pdf_bytes,
+            document={"document_id": "doc_local"},
+        )
+        self.assertFalse(reused)
+        self.assertEqual(manifest.converter, "pymupdf")
+        self.assertEqual(manifest.page_count, 4)
+        self.assertEqual(manifest.kept_count, 3)
+        self.assertEqual(manifest.dropped_count, 1)
+
+        by_page = {p.page_no: p for p in manifest.pages}
+        self.assertTrue(by_page[4].dropped)
+        self.assertEqual(by_page[4].image_path, "")
+        self.assertFalse(by_page[1].has_visual)
+        self.assertTrue(by_page[2].has_visual)
+        self.assertFalse(by_page[3].has_visual)
+
+        # Images are compressed JPEG and watermarks stripped from extracted text.
+        for pno in (1, 2, 3):
+            img_path = Path(by_page[pno].image_path)
+            self.assertEqual(img_path.suffix, ".jpg")
+            self.assertTrue(img_path.read_bytes().startswith(b"\xff\xd8\xff"))
+            txt = Path(by_page[pno].text_path).read_text(encoding="utf-8")
+            self.assertNotIn("CONFIDENTIAL WATERMARK", txt)
+
+        # Second call reuses cache immediately.
+        cached, reused_again = await prepare_job(
+            store=self.store,
+            filename="sample.pdf",
+            content=pdf_bytes,
+            document={"document_id": "doc_local"},
+        )
+        self.assertTrue(reused_again)
+        self.assertEqual(cached.job_id, manifest.job_id)
+
+    async def test_local_markdown_splitter_produces_text_only_pages(self):
+        md = "# 登录模块\n用户输入手机号登录。\n\n## 异常规则\n连续失败五次锁定 30 分钟。\n".encode("utf-8")
+        manifest, reused = await prepare_job(
+            store=self.store,
+            filename="prd.md",
+            content=md,
+            document={"document_id": "doc_md"},
+        )
+        self.assertFalse(reused)
+        self.assertEqual(manifest.converter, "local_text")
+        self.assertEqual(manifest.kept_count, 1)
+        self.assertFalse(manifest.pages[0].has_visual)
+        self.assertEqual(manifest.pages[0].image_path, "")
+        self.assertTrue(Path(manifest.pages[0].text_path).is_file())
+
+
+class FastExtractorAndAuditorTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.store = PrdStore(self.temporary.name)
+
+    def tearDown(self):
+        self.temporary.cleanup()
+
+    async def test_concurrent_extract_routes_text_and_vision_and_caches_cards(self):
+        from types import SimpleNamespace
+        from prd_cleaner.services.extractor import extract_pages
+
+        pdf_bytes = _build_real_sample_pdf()
+        manifest, _ = await prepare_job(
+            store=self.store,
+            filename="sample.pdf",
+            content=pdf_bytes,
+            document={"document_id": "doc_1"},
+        )
+
+        vision_calls: list[int] = []
+        text_calls: list[int] = []
+
+        class FakeVision:
+            async def ainvoke(self, messages, config=None):
+                human = messages[-1].content
+                self.assert_list = isinstance(human, list)
+                text_part = human[0]["text"]
+                page_no = int([line for line in text_part.splitlines() if line.startswith("页号：")][0].split("：", 1)[1])
+                vision_calls.append(page_no)
+                return SimpleNamespace(
+                    content=json.dumps(
+                        {
+                            "page_no": page_no,
+                            "page_kind": "prototype",
+                            "title": f"原型页 {page_no}",
+                            "section_path": ["核心流程"],
+                            "summary": "包含箭头跳转说明。",
+                            "controls": [
+                                {"control": "提交按钮", "action": "点击", "expected": "跳转确认页", "origin": "annotation"}
+                            ],
+                            "anomalies": [{"kind": "suspect_bug", "detail": "跳转目标与标题不一致", "where": "右上角"}],
+                        },
+                        ensure_ascii=False,
+                    )
+                )
+
+        class FakeText:
+            async def ainvoke(self, messages, config=None):
+                text_part = str(messages[-1].content)
+                page_no = int([line for line in text_part.splitlines() if line.startswith("页号：")][0].split("：", 1)[1])
+                text_calls.append(page_no)
+                return SimpleNamespace(
+                    content=json.dumps(
+                        {
+                            "page_no": page_no,
+                            "page_kind": "text",
+                            "title": f"说明页 {page_no}",
+                            "section_path": ["登录模块"],
+                            "summary": "定义登录与错误码规则。",
+                            "rules": ["连续失败 5 次锁定 30 分钟"],
+                        },
+                        ensure_ascii=False,
+                    )
+                )
+
+        summary = await extract_pages(
+            store=self.store,
+            manifest=manifest,
+            vision_model=FakeVision(),
+            text_model=FakeText(),
+            concurrency=4,
+            text_fast_path=True,
+        )
+        self.assertEqual(summary.succeeded, 3)
+        self.assertEqual(summary.failed_pages, [])
+        self.assertEqual(sorted(vision_calls), [2])
+        self.assertEqual(sorted(text_calls), [1, 3])
+        self.assertEqual(summary.vision_count, 1)
+        self.assertEqual(summary.text_count, 2)
+        self.assertEqual(summary.cached_count, 0)
+
+        # Second run reuses all 3 cards without invoking any model.
+        class FailIfCalled:
+            async def ainvoke(self, messages, config=None):
+                raise AssertionError("cached cards should not invoke models")
+
+        cached_summary = await extract_pages(
+            store=self.store,
+            manifest=manifest,
+            vision_model=FailIfCalled(),
+            text_model=FailIfCalled(),
+            concurrency=4,
+        )
+        self.assertEqual(cached_summary.cached_count, 3)
+        self.assertEqual(cached_summary.vision_count, 0)
+        self.assertEqual(cached_summary.text_count, 0)
+
+    async def test_audit_job_parallel_direct_and_deterministic_pages(self):
+        from types import SimpleNamespace
+        from prd_cleaner.services.auditor import audit_job
+
+        pdf_bytes = _build_real_sample_pdf()
+        manifest, _ = await prepare_job(
+            store=self.store,
+            filename="sample.pdf",
+            content=pdf_bytes,
+            document={"document_id": "doc_2"},
+        )
+        for pno in (1, 2, 3):
+            self.store.save_card(
+                manifest.job_id,
+                PageCard(
+                    page_no=pno,
+                    page_kind="prototype" if pno == 2 else "text",
+                    title=f"第 {pno} 页标题",
+                    summary=f"第 {pno} 页功能说明。",
+                    anomalies=[{"kind": "not_developed", "detail": "写着暂未开发却有按钮注释"}] if pno == 2 else [],
+                ),
+            )
+
+        calls = 0
+
+        class FakeAuditModel:
+            def bind(self, **kwargs):
+                return _Bound(kwargs)
+
+            async def ainvoke(self, messages, config=None):
+                nonlocal calls
+                calls += 1
+                return SimpleNamespace(content="## 1. 暂未开发\n- [p2] 写着暂未开发却有按钮注释")
+
+        class _Bound:
+            def __init__(self, kwargs):
+                self.kwargs = kwargs
+
+            async def ainvoke(self, messages, config=None):
+                nonlocal calls
+                calls += 1
+                return SimpleNamespace(
+                    content=json.dumps(
+                        {
+                            "title": "示例登录 PRD",
+                            "sections": [{"title": "登录", "level": 1, "page_nos": [1, 2, 3], "children": []}],
+                            "glossary": [{"canonical": "验证码", "aliases": ["短信码"], "note": "6位数字"}],
+                            "items": [
+                                {
+                                    "id": "R-001",
+                                    "page_nos": [1, 2],
+                                    "section": "登录",
+                                    "title": "手机号登录",
+                                    "description": "输入手机号和验证码登录。",
+                                    "tags": ["NOT_DEVELOPED"],
+                                    "tag_reason": "p2 写暂未开发但给了注释",
+                                }
+                            ],
+                        },
+                        ensure_ascii=False,
+                    )
+                )
+
+        result = await audit_job(store=self.store, manifest=manifest, model=FakeAuditModel())
+        self.assertEqual(calls, 2)  # parallel clean_prd + issues_md
+        self.assertEqual(result.mode, "direct")
+        self.assertEqual(len(result.clean_prd.pages), 3)  # deterministically built from cards
+        self.assertEqual(result.tag_counts["NOT_DEVELOPED"], 1)
+        self.assertTrue(result.clean_prd_path.is_file())
+        self.assertTrue(result.issues_path.is_file())
+
+    async def test_clean_prd_tool_streams_progress_and_reuses_full_cache(self):
+        from types import SimpleNamespace
+        from case_agent.services.storage import DocumentStore
+        from prd_cleaner.services.auditor import AuditResult
+        from prd_cleaner.services.extractor import ExtractionSummary
+        from prd_cleaner.schemas import CleanPRD, CleanPRDSource
+
+        doc_store = DocumentStore(self.temporary.name)
+        meta = doc_store.save_document("sample.pdf", _build_real_sample_pdf())
+        events: list[dict] = []
+
+        async def fake_extract(*, store, manifest, force=False, progress=None, **kwargs):
+            for p in manifest.pages:
+                if not p.dropped:
+                    store.save_card(
+                        manifest.job_id,
+                        PageCard(page_no=p.page_no, page_kind="text", title=f"P{p.page_no}", summary="ok"),
+                    )
+            if progress:
+                await progress({"event": "start", "total": manifest.kept_count, "completed": 0, "cached_count": 0, "vision_planned": 1, "text_planned": 2, "concurrency": 6, "pages": []})
+                await progress({"event": "page_done", "page_no": 1, "route": "text", "completed": 1, "total": manifest.kept_count, "vision_count": 0, "text_count": 1, "cached_count": 0, "failed_count": 0, "page_kind": "text", "title": "P1", "anomalies": 0, "elapsed_ms": 120})
+            return ExtractionSummary(job_id=manifest.job_id, total_pages=manifest.kept_count, succeeded=manifest.kept_count, vision_count=1, text_count=2, elapsed_ms=300)
+
+        async def fake_audit(*, store, manifest, failed_pages=None, focus="", progress=None, **kwargs):
+            clean = CleanPRD(
+                title="示例 PRD",
+                source=CleanPRDSource(job_id=manifest.job_id, filename=manifest.document.filename, page_count=manifest.page_count, kept_count=manifest.kept_count, audit_model="deepseek-chat"),
+                generated_at="2026-01-01T00:00:00+00:00",
+                sections=[{"title": "登录", "level": 1, "page_nos": [1, 2, 3]}],
+                items=[{"id": "R-001", "page_nos": [1], "section": "登录", "title": "登录", "description": "登录说明", "tags": ["SUSPECT_BUG"], "tag_reason": "测试"}],
+                pages=[{"page_no": 1, "kind": "text", "title": "P1", "summary": "ok"}],
+            )
+            cpath = store.save_clean_prd(manifest.job_id, clean)
+            ipath = store.save_issues(manifest.job_id, "## 疑点\n- [p1] 示例")
+            return AuditResult(
+                job_id=manifest.job_id,
+                clean_prd=clean,
+                clean_prd_path=cpath,
+                issues_markdown="## 疑点\n- [p1] 示例",
+                issues_path=ipath,
+                tag_counts={"NOT_DEVELOPED": 0, "SUSPECT_BUG": 1, "ENTRY_ONLY": 0},
+                elapsed_ms=200,
+            )
+
+        runtime = SimpleNamespace(state={"active_document": meta})
+        with (
+            patch.object(prd_tools, "prd_store", self.store),
+            patch.object(prd_tools, "document_store", doc_store),
+            patch.object(prd_tools, "get_stream_writer", return_value=events.append),
+            patch.object(prd_tools, "extract_pages", side_effect=fake_extract),
+            patch.object(prd_tools, "audit_job", side_effect=fake_audit),
+        ):
+            res1 = await prd_tools.clean_prd.coroutine(tool_call_id="call_clean_1", runtime=runtime)
+            self.assertIsInstance(res1, Command)
+            self.assertIn("prd_job", res1.update)
+            msg1 = res1.update["messages"][0]
+            self.assertEqual(msg1.artifact["type"], "prd_clean_result")
+            self.assertEqual(msg1.artifact["item_count"], 1)
+            self.assertTrue(any(e.get("type") == "prd_clean_progress" for e in events))
+            self.assertTrue(any(e.get("type") == "activity_event" for e in events))
+
+        # Second call with same doc and no focus hits full-pipeline cache without calling extract/audit.
+        with (
+            patch.object(prd_tools, "prd_store", self.store),
+            patch.object(prd_tools, "document_store", doc_store),
+            patch.object(prd_tools, "get_stream_writer", return_value=lambda _: None),
+            patch.object(prd_tools, "extract_pages", side_effect=AssertionError("should reuse cache")),
+            patch.object(prd_tools, "audit_job", side_effect=AssertionError("should reuse cache")),
+        ):
+            res2 = await prd_tools.clean_prd.coroutine(tool_call_id="call_clean_2", runtime=runtime)
+            self.assertIsInstance(res2, Command)
+            self.assertTrue(res2.update["messages"][0].artifact["reused_full_cache"])
+
+
 if __name__ == "__main__":
     unittest.main()

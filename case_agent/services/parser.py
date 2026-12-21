@@ -20,6 +20,11 @@ from case_agent.schemas import (
     MAX_FILE_BYTES,
     ParsedDocument,
 )
+from case_agent.services.fast_parser import (
+    VisionDescriber,
+    try_parse_locally,
+    vision_available,
+)
 from case_agent.services.storage import _safe_filename
 
 
@@ -28,7 +33,19 @@ _MIME_TYPES = {
     ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
     ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
     ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+    ".bmp": "image/bmp",
 }
+
+_IMAGE_SIGNATURES = (
+    (".png", b"\x89PNG\r\n\x1a\n", "PNG"),
+    (".jpg", b"\xff\xd8\xff", "JPEG"),
+    (".jpeg", b"\xff\xd8\xff", "JPEG"),
+    (".bmp", b"BM", "BMP"),
+)
 
 
 def validate_file(filename: str, content: bytes) -> str:
@@ -45,6 +62,11 @@ def validate_file(filename: str, content: bytes) -> str:
         raise CaseAgentError("invalid_file", "PDF 文件内容无效。", 422)
     if extension in {".docx", ".xlsx", ".pptx"} and not content.startswith(b"PK\x03\x04"):
         raise CaseAgentError("invalid_file", "Office 文件内容无效或文件已损坏。", 422)
+    for image_extension, signature, label in _IMAGE_SIGNATURES:
+        if extension == image_extension and not content.startswith(signature):
+            raise CaseAgentError("invalid_file", f"{label} 图片内容无效或文件已损坏。", 422)
+    if extension == ".webp" and not (content.startswith(b"RIFF") and content[8:12] == b"WEBP"):
+        raise CaseAgentError("invalid_file", "WEBP 图片内容无效或文件已损坏。", 422)
     return name
 
 
@@ -61,6 +83,14 @@ def decode_text(content: bytes) -> str:
     if not text.strip() or "\x00" in text:
         raise CaseAgentError("invalid_text", "文件中没有可用文本。", 422)
     return text.strip()
+
+
+def _env_flag(name: str, default: bool) -> bool:
+    """Read a boolean switch from the environment; unset/blank falls back to the default."""
+    raw = os.getenv(name, "").strip().lower()
+    if not raw:
+        return default
+    return raw not in {"0", "false", "no", "off"}
 
 
 def _merge_picture_descriptions(markdown: str, json_content: object) -> str:
@@ -112,6 +142,8 @@ class DocumentParser:
         client: httpx.AsyncClient | None = None,
         poll_interval: float = 2.0,
         timeout: float | None = None,
+        parser_mode: str | None = None,
+        vision_describer: VisionDescriber | None = None,
     ) -> None:
         self.base_url = (base_url or os.getenv("DOCLING_BASE_URL", "http://127.0.0.1:5001")).rstrip("/")
         parsed = urlsplit(self.base_url)
@@ -129,28 +161,56 @@ class DocumentParser:
             raise CaseAgentError("docling_config", "Docling 超时时间必须在 0–1800 秒之间。", 503)
         self.client = client
         self.poll_interval = poll_interval
+        raw_mode = (parser_mode or os.getenv("CASE_PARSER_MODE", "auto")).strip().lower()
+        self.parser_mode = raw_mode if raw_mode in {"auto", "local", "docling"} else "auto"
+        self.vision_describer = vision_describer
         self.ocr_preset = os.getenv("DOCLING_OCR_PRESET", "rapidocr_zh").strip() or "rapidocr_zh"
         self.picture_description_preset = (
-            os.getenv("DOCLING_PICTURE_DESCRIPTION_PRESET", "travel_qwen_fast").strip()
-            or "travel_qwen_fast"
+            os.getenv("DOCLING_PICTURE_DESCRIPTION_PRESET", "default").strip() or "default"
         )
+        self.do_picture_description = _env_flag("DOCLING_DO_PICTURE_DESCRIPTION", True)
         default_scale = "1.25" if self.picture_description_preset == "travel_qwen_fast" else "2.0"
         self.images_scale = float(os.getenv("DOCLING_IMAGES_SCALE", default_scale))
         if not 0.5 <= self.images_scale <= 4:
             raise CaseAgentError("docling_config", "DOCLING_IMAGES_SCALE 必须在 0.5–4 之间。", 503)
         self.picture_area_threshold = os.getenv("DOCLING_PICTURE_AREA_THRESHOLD", "0.05").strip()
 
+    def _prefer_local_fast(self, extension: str) -> bool:
+        if self.client is not None or self.parser_mode == "docling":
+            return False
+        if extension == ".xlsx":
+            return True
+        if extension == ".docx" and not self.do_picture_description:
+            return True
+        if extension in {".pdf", ".docx", ".pptx"}:
+            return (not self.do_picture_description) or self.vision_describer is not None or vision_available()
+        return self.vision_describer is not None or vision_available()
+
     def cache_key(self, filename: str, content: bytes) -> str:
         """Identify equivalent source bytes and the parsing settings that affect output."""
         extension = PurePosixPath(filename).suffix.lower()
         if extension in {".md", ".txt"}:
             profile = {"parser": "local", "version": 1}
+        elif self._prefer_local_fast(extension):
+            vision_model = (
+                self.vision_describer.model_name
+                if self.vision_describer is not None
+                else (os.getenv("CASE_VISION_MODEL", "").strip() or os.getenv("PRD_VISION_MODEL", "").strip())
+            )
+            profile = {
+                "parser": "local_fast",
+                "version": 3,
+                "ext": extension,
+                "do_picture_description": self.do_picture_description,
+                "vision_model": vision_model if self.do_picture_description else "",
+            }
         else:
             profile = {
                 "parser": "docling",
                 "version": 2,
                 "ocr": self.ocr_preset,
                 "picture_description": self.picture_description_preset,
+                "do_picture_description": self.do_picture_description,
                 "images_scale": self.images_scale,
                 "picture_area_threshold": self.picture_area_threshold,
             }
@@ -174,11 +234,29 @@ class DocumentParser:
         if extension in {".md", ".txt"}:
             markdown = decode_text(content)
         else:
-            markdown = await self._remote_markdown(name, content, progress)
+            local_markdown: str | None = None
+            if self.client is None and self.parser_mode != "docling":
+                local_markdown = await try_parse_locally(
+                    name,
+                    content,
+                    do_picture_description=self.do_picture_description,
+                    progress=progress,
+                    describer=self.vision_describer,
+                )
+                if local_markdown is None and self.parser_mode == "local":
+                    raise CaseAgentError(
+                        "local_parser_unavailable",
+                        f"本地模式无法解析 {extension}（缺少 Office 转换器或视觉模型配置），请改用 CASE_PARSER_MODE=auto。",
+                        503,
+                    )
+            if local_markdown is not None:
+                markdown = local_markdown
+            else:
+                markdown = await self._remote_markdown(name, content, progress)
         if len(markdown) > MAX_DOCUMENT_CHARS:
             raise CaseAgentError(
                 "document_too_large",
-                "解析后的文档超过 96,000 字符，请按业务模块拆分后重试。",
+                f"解析后的文档超过 {MAX_DOCUMENT_CHARS:,} 字符，请按业务模块拆分后重试。",
                 413,
             )
         return ParsedDocument(filename=name, markdown=markdown.strip())
@@ -226,10 +304,8 @@ class DocumentParser:
         markdown = document.get("md_content")
         if not isinstance(markdown, str):
             markdown = ""
-        markdown = _merge_picture_descriptions(
-            markdown,
-            document.get("json_content"),
-        )
+        if self.do_picture_description:
+            markdown = _merge_picture_descriptions(markdown, document.get("json_content"))
         if not markdown.strip():
             raise CaseAgentError("empty_document", "解析结果中没有可读文本。", 422)
         return markdown.strip()
@@ -275,7 +351,7 @@ class DocumentParser:
                     "ocr_preset",
                     (None, self.ocr_preset),
                 ),
-                ("do_picture_description", (None, "true")),
+                ("do_picture_description", (None, "true" if self.do_picture_description else "false")),
                 (
                     "picture_description_preset",
                     (None, self.picture_description_preset),
@@ -304,8 +380,11 @@ class DocumentParser:
             elapsed_seconds=0,
         )
         started_at = time.monotonic()
+        step = 0
         while task.get("task_status") in {"pending", "started"}:
-            await asyncio.sleep(self.poll_interval)
+            if self.poll_interval > 0:
+                await asyncio.sleep(min(self.poll_interval, 0.5 * (1.5**step)))
+            step += 1
             task = await self._request(client, "GET", status_path, headers)
             self._report(
                 progress,
