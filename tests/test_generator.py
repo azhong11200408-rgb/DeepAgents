@@ -5,6 +5,13 @@ import unittest
 from case_agent.errors import CaseAgentError
 from case_agent.schemas import Analysis, CaseBatch, ParsedDocument
 from case_agent.services.generator import generate_suite, split_document
+from case_agent.services.validation import (
+    OutputIssue,
+    parse_and_validate_json,
+    schema_issue,
+    validate_analysis,
+)
+from pydantic import ValidationError
 from tests.factories import make_metadata
 
 
@@ -173,6 +180,163 @@ class GeneratorTests(unittest.TestCase):
                 )
             )
         self.assertEqual(caught.exception.code, "no_test_points")
+
+    def test_parse_and_validate_json_sanitizes_wide_sources_fences_and_extras(self):
+        raw = """```json
+        {
+          "extra_top": "ignored",
+          "points": [
+            {
+              "id": "ignored_id",
+              "title": "电子面单参数校验",
+              "business_rule": "支持多家快递公司参数规则",
+              "scenario": "全量字段校验",
+              "source_ids": ["1", 2, 3, 4, 5, 6],
+              "note": "extra field"
+            },
+          ],
+          "open_questions": ["  待确认超时时间 ", ""],
+        }
+        ```"""
+        parsed = parse_and_validate_json(Analysis, raw, source_count=6)
+        validate_analysis(parsed, 6)
+        self.assertEqual(len(parsed.points), 1)
+        self.assertEqual(parsed.points[0].source_ids, [1, 2, 3, 4])
+        self.assertEqual(parsed.open_questions, ["待确认超时时间"])
+
+    def test_parse_and_validate_json_keeps_out_of_range_sources_rejected(self):
+        raw = json.dumps(
+            {
+                "points": [
+                    {
+                        "title": "越界引用",
+                        "business_rule": "规则",
+                        "scenario": "场景",
+                        "source_ids": [99],
+                    }
+                ],
+                "open_questions": [],
+            }
+        )
+        parsed = parse_and_validate_json(Analysis, raw, source_count=6)
+        with self.assertRaises(OutputIssue) as caught:
+            validate_analysis(parsed, 6)
+        self.assertEqual(caught.exception.code, "llm_source_invalid")
+
+    def test_parse_and_validate_case_batch_normalizes_lists_and_case(self):
+        raw = json.dumps(
+            {
+                "cases": [
+                    {
+                        "point_id": "TP-001",
+                        "title": "验证接口签名",
+                        "priority": "p0",
+                        "category": "Negative ",
+                        "preconditions": ["", "   "],
+                        "test_data": "AppKey=123",
+                        "steps": [
+                            {"action": "提交错误签名", "expected_result": "返回 102 校验失败", "extra": 1}
+                        ],
+                        "assumptions": [""],
+                        "unexpected_key": True,
+                    }
+                ]
+            }
+        )
+        batch = parse_and_validate_json(CaseBatch, raw)
+        self.assertEqual(batch.cases[0].priority, "P0")
+        self.assertEqual(batch.cases[0].category, "negative")
+        self.assertEqual(batch.cases[0].preconditions, ["无"])
+        self.assertEqual(batch.cases[0].test_data, ["AppKey=123"])
+        self.assertEqual(batch.cases[0].assumptions, [])
+
+    def test_schema_issue_preserves_real_field_paths(self):
+        with self.assertRaises(ValidationError) as caught:
+            Analysis.model_validate(
+                {
+                    "points": [
+                        {
+                            "title": "规则",
+                            "business_rule": "内容",
+                            "scenario": "场景",
+                            "source_ids": [1, 2, 3, 4, 5],
+                        }
+                    ]
+                }
+            )
+        issue = schema_issue(caught.exception)
+        self.assertEqual(issue.code, "llm_schema_invalid")
+        self.assertEqual(issue.details["issues"][0]["path"], "points.0.source_ids")
+
+    def test_analyze_and_case_batch_half_split_fallback_recovers_from_schema_failure(self):
+        long_markdown = "\n".join(
+            f"规则 {i}：接口字段 field_{i} 长度上限为 {i + 10} 字符，超长时返回 103 格式错误。"
+            for i in range(90)
+        )
+        split_seen = {"analysis": 0, "cases": 0}
+
+        async def flaky_invoke(schema, messages):
+            payload = json.loads(messages[1][1])
+            if schema is Analysis:
+                # 首次大块（>=4 个 source block）故意返回损坏 JSON，拆半后成功
+                if len(payload["sources"]) >= 4:
+                    split_seen["analysis"] += 1
+                    return Analysis.model_validate_json("{broken")
+                first_text = payload["sources"][0]["text"]
+                tag = first_text[:12]
+                return Analysis.model_validate(
+                    {
+                        "points": [
+                            {
+                                "title": f"子段测试点-{tag}",
+                                "business_rule": f"业务规则-{tag}",
+                                "scenario": f"校验场景-{tag}",
+                                "source_ids": [1],
+                            }
+                        ],
+                        "open_questions": [],
+                    }
+                )
+            # Stage 2：多点批次故意触发截断，拆为单点批次后成功
+            if len(payload["points"]) > 1:
+                split_seen["cases"] += 1
+                raise CaseAgentError("llm_output_truncated", "输出超长", 502)
+            point = payload["points"][0]
+            return CaseBatch.model_validate(
+                {
+                    "cases": [
+                        {
+                            "point_id": point["id"],
+                            "title": f"验证{point['title']}",
+                            "priority": "P1",
+                            "category": "boundary",
+                            "preconditions": ["服务已启动"],
+                            "test_data": ["长度超限输入"],
+                            "steps": [
+                                {
+                                    "action": "提交超长字段值",
+                                    "expected_result": "返回 103 格式错误",
+                                }
+                            ],
+                            "assumptions": [],
+                        }
+                    ]
+                }
+            )
+
+        suite = asyncio.run(
+            generate_suite(
+                ParsedDocument(filename="大接口文档.md", markdown=long_markdown),
+                make_metadata(),
+                suite_id="suite_" + "c" * 32,
+                model_id="deepseek-chat",
+                invoke=flaky_invoke,
+            )
+        )
+        self.assertGreater(split_seen["analysis"], 0)
+        self.assertGreater(split_seen["cases"], 0)
+        self.assertGreaterEqual(len(suite.points), 2)
+        self.assertEqual(len(suite.cases), len(suite.points))
 
 
 if __name__ == "__main__":

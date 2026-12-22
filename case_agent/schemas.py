@@ -56,8 +56,8 @@ class PointDraft(PointDetails):
 
 
 class Analysis(StrictModel):
-    points: list[PointDraft] = Field(default_factory=list, max_length=30)
-    open_questions: list[Text] = Field(default_factory=list, max_length=20)
+    points: list[PointDraft] = Field(default_factory=list, max_length=50)
+    open_questions: list[Text] = Field(default_factory=list, max_length=30)
 
 
 class TestPoint(PointDetails):
@@ -83,7 +83,7 @@ class CaseDraft(StrictModel):
 
 
 class CaseBatch(StrictModel):
-    cases: list[CaseDraft] = Field(min_length=1, max_length=30)
+    cases: list[CaseDraft] = Field(min_length=1, max_length=50)
 
 
 class TestCase(CaseDraft):

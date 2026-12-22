@@ -11,13 +11,21 @@ import asyncio
 import json
 import logging
 import os
+import random
 import re
 from collections.abc import Awaitable, Callable, Iterable
 from datetime import datetime, timezone
 from typing import Any
 
 from langchain_deepseek import ChatDeepSeek
-from openai import APITimeoutError, LengthFinishReasonError
+from openai import (
+    APIConnectionError,
+    APIStatusError,
+    APITimeoutError,
+    InternalServerError,
+    LengthFinishReasonError,
+    RateLimitError,
+)
 from pydantic import BaseModel, ValidationError
 
 from case_agent.errors import CaseAgentError
@@ -40,6 +48,7 @@ from case_agent.schemas import (
 )
 from case_agent.services.skills_loader import SkillGuidance
 from case_agent.services.validation import (
+    parse_and_validate_json,
     validate_analysis,
     validate_cases,
     validated_output,
@@ -191,47 +200,127 @@ def _content_text(content: Any) -> str:
     raise CaseAgentError("llm_invalid_response", "模型返回了无法识别的内容。", 502)
 
 
+def _extract_source_count(schema: type[BaseModel], messages: list) -> int | None:
+    if schema is not Analysis or len(messages) < 2:
+        return None
+    try:
+        payload = json.loads(messages[1][1])
+    except Exception:
+        return None
+    sources = payload.get("sources") if isinstance(payload, dict) else None
+    return len(sources) if isinstance(sources, list) and sources else None
+
+
+def _is_transient_llm_error(exc: Exception) -> bool:
+    if isinstance(exc, (RateLimitError, APIConnectionError, InternalServerError)):
+        return True
+    if isinstance(exc, APIStatusError):
+        status = getattr(exc, "status_code", None)
+        return isinstance(status, int) and (status in {408, 409, 429} or status >= 500)
+    return False
+
+
+def _split_chunk_in_half(chunk: str) -> tuple[str, str] | None:
+    if len(chunk) < 1_500:
+        return None
+    mid = len(chunk) // 2
+    boundary = chunk.rfind("\n", mid - 600, mid + 600)
+    if boundary <= 200 or boundary >= len(chunk) - 200:
+        boundary = mid
+    left = chunk[:boundary].strip()
+    right = chunk[boundary:].strip()
+    if not left or not right:
+        return None
+    return left, right
+
+
 def model_invoker(model_id: str) -> Callable:
     if not os.getenv("DEEPSEEK_API_KEY", "").strip():
         raise CaseAgentError("llm_config", "服务端未配置 DEEPSEEK_API_KEY。", 503)
-    model = ChatDeepSeek(
+    primary_model = ChatDeepSeek(
         model=model_id,
         temperature=0,
         timeout=120,
-        max_retries=1,
+        max_retries=0,
+        max_tokens=MODEL_MAX_OUTPUT_TOKENS,
+    )
+    # 纠错轮微调温度，避免 temperature=0 复现完全相同的非法 JSON 引号错误
+    retry_model = ChatDeepSeek(
+        model=model_id,
+        temperature=0.2,
+        timeout=120,
+        max_retries=0,
         max_tokens=MODEL_MAX_OUTPUT_TOKENS,
     )
 
     async def invoke(schema: type[BaseModel], messages: list) -> BaseModel:
-        try:
-            response = await model.bind(response_format={"type": "json_object"}).ainvoke(
-                messages,
-                config={"tags": ["nostream"]},
-            )
-            if response.response_metadata.get("finish_reason") == "length":
+        active_model = retry_model if len(messages) > 2 else primary_model
+        source_count = _extract_source_count(schema, messages)
+        max_transient_attempts = 4
+
+        for transient_attempt in range(max_transient_attempts):
+            try:
+                response = await active_model.bind(
+                    response_format={"type": "json_object"}
+                ).ainvoke(
+                    messages,
+                    config={"tags": ["nostream"]},
+                )
+                if response.response_metadata.get("finish_reason") == "length":
+                    raise CaseAgentError(
+                        "llm_output_truncated",
+                        "模型输出达到长度上限，请缩小文档范围后重试。",
+                        502,
+                    )
+                return parse_and_validate_json(
+                    schema,
+                    _content_text(response.content),
+                    source_count=source_count,
+                )
+            except LengthFinishReasonError as exc:
                 raise CaseAgentError(
                     "llm_output_truncated",
                     "模型输出达到长度上限，请缩小文档范围后重试。",
                     502,
+                ) from exc
+            except APITimeoutError as exc:
+                if transient_attempt + 1 < max_transient_attempts:
+                    delay = (2**transient_attempt) + random.uniform(0.1, 0.5)
+                    logger.warning(
+                        "Document model call timed out (attempt %d/%d), retrying in %.1fs",
+                        transient_attempt + 1,
+                        max_transient_attempts,
+                        delay,
+                    )
+                    await asyncio.sleep(delay)
+                    continue
+                raise CaseAgentError("llm_timeout", "模型请求超时，请重试。", 504) from exc
+            except (CaseAgentError, ValidationError):
+                raise
+            except Exception as exc:
+                if _is_transient_llm_error(exc) and transient_attempt + 1 < max_transient_attempts:
+                    delay = (2**transient_attempt) + random.uniform(0.15, 0.6)
+                    logger.warning(
+                        "Transient document model error (%s, status=%s, attempt %d/%d), retrying in %.1fs",
+                        type(exc).__name__,
+                        getattr(exc, "status_code", None),
+                        transient_attempt + 1,
+                        max_transient_attempts,
+                        delay,
+                    )
+                    await asyncio.sleep(delay)
+                    continue
+                logger.warning(
+                    "Document model call failed: %s (status=%s)",
+                    type(exc).__name__,
+                    getattr(exc, "status_code", None),
                 )
-            return schema.model_validate_json(_content_text(response.content))
-        except LengthFinishReasonError as exc:
-            raise CaseAgentError(
-                "llm_output_truncated",
-                "模型输出达到长度上限，请缩小文档范围后重试。",
-                502,
-            ) from exc
-        except APITimeoutError as exc:
-            raise CaseAgentError("llm_timeout", "模型请求超时，请重试。", 504) from exc
-        except (CaseAgentError, ValidationError):
-            raise
-        except Exception as exc:
-            logger.warning("Document model call failed: %s", type(exc).__name__)
-            raise CaseAgentError(
-                "llm_unavailable",
-                "模型请求失败，请检查密钥、额度、模型配置和网络。",
-                503,
-            ) from exc
+                raise CaseAgentError(
+                    "llm_unavailable",
+                    "模型请求失败，请检查密钥、额度、模型配置和网络。",
+                    503,
+                ) from exc
+        raise AssertionError("unreachable")
 
     return invoke
 
@@ -323,7 +412,8 @@ class _Pipeline:
     ) -> tuple[list[TestPoint], list[str]]:
         """Stage 1: analyze all chunks concurrently; merge in chunk order and dedup."""
         semaphore = asyncio.Semaphore(max(1, concurrency))
-        slots: list[Analysis | None] = [None] * len(chunks)
+        # 每个槽位保存 [(sub_chunk_text, Analysis), ...]，支持失败单段自动对半拆解兜底
+        slots: list[list[tuple[str, Analysis]] | None] = [None] * len(chunks)
         completed = 0
         instruction = self.analysis_instruction + instruction_extra
         existing_keys = {dedup_key(point.business_rule, point.scenario) for point in existing_points}
@@ -334,24 +424,55 @@ class _Pipeline:
                     {"type": "test_case_progress", "stage": stage, "current": current, "total": len(chunks), **details}
                 )
 
+        async def analyze_piece(
+            index: int,
+            piece: str,
+            depth: int = 0,
+        ) -> list[tuple[str, Analysis]]:
+            blocks = [piece[i : i + SOURCE_BLOCK_CHARS] for i in range(0, len(piece), SOURCE_BLOCK_CHARS)]
+            try:
+                async with semaphore:
+                    analysis: Analysis = await self.ask(
+                        Analysis,
+                        instruction,
+                        {
+                            "segment": index,
+                            "total_segments": len(chunks),
+                            "focus": focus,
+                            "sources": [{"id": i, "text": text} for i, text in enumerate(blocks, 1)],
+                        },
+                        lambda result, count=len(blocks): validate_analysis(result, count),
+                    )
+                return [(piece, analysis)]
+            except CaseAgentError as exc:
+                if (
+                    exc.code in {"llm_schema_invalid", "llm_source_invalid", "llm_output_truncated"}
+                    and depth < 2
+                ):
+                    halves = _split_chunk_in_half(piece)
+                    if halves is not None:
+                        logger.warning(
+                            "Segment %d failed with %s (len=%d, depth=%d); splitting into 2 sub-segments",
+                            index,
+                            exc.code,
+                            len(piece),
+                            depth,
+                        )
+                        left_res, right_res = await asyncio.gather(
+                            analyze_piece(index, halves[0], depth + 1),
+                            analyze_piece(index, halves[1], depth + 1),
+                        )
+                        return [*left_res, *right_res]
+                raise
+
         async def run(index: int, chunk: str) -> None:
             nonlocal completed, last_completed, last_points, last_questions
-            blocks = [chunk[i : i + SOURCE_BLOCK_CHARS] for i in range(0, len(chunk), SOURCE_BLOCK_CHARS)]
-            async with semaphore:
-                analysis: Analysis = await self.ask(
-                    Analysis,
-                    instruction,
-                    {
-                        "segment": index,
-                        "total_segments": len(chunks),
-                        "focus": focus,
-                        "sources": [{"id": i, "text": text} for i, text in enumerate(blocks, 1)],
-                    },
-                    lambda result, count=len(blocks): validate_analysis(result, count),
-                )
-            slots[index - 1] = analysis
+            pieces = await analyze_piece(index, chunk, 0)
+            slots[index - 1] = pieces
             completed += 1
-            last_completed, last_points, last_questions = index, len(analysis.points), len(analysis.open_questions)
+            last_completed = index
+            last_points = sum(len(analysis.points) for _, analysis in pieces)
+            last_questions = sum(len(analysis.open_questions) for _, analysis in pieces)
             if completed < len(chunks):
                 await report(
                     "analyzing",
@@ -370,27 +491,32 @@ class _Pipeline:
         points: list[TestPoint] = []
         questions: list[str] = []
         seen: set[tuple[str, str]] = set(existing_keys)
-        for index, analysis in enumerate(slots, 1):
-            if analysis is None:
+        for index, pieces in enumerate(slots, 1):
+            if not pieces:
                 continue
-            chunk = chunks[index - 1]
-            blocks = [chunk[i : i + SOURCE_BLOCK_CHARS] for i in range(0, len(chunk), SOURCE_BLOCK_CHARS)]
-            for point in analysis.points:
-                first, last = min(point.source_ids), max(point.source_ids)
-                excerpt = "".join(blocks[first - 1 : last]).strip()
-                key = dedup_key(point.business_rule, point.scenario)
-                if key in seen:
-                    continue
-                seen.add(key)
-                points.append(
-                    TestPoint(
-                        **point.model_dump(exclude={"source_ids"}),
-                        source_excerpt=excerpt,
-                        id=f"TP-{len(points) + 1:03}",
-                        source_chunk=index,
+            for piece_text, analysis in pieces:
+                blocks = [
+                    piece_text[i : i + SOURCE_BLOCK_CHARS]
+                    for i in range(0, len(piece_text), SOURCE_BLOCK_CHARS)
+                ]
+                for point in analysis.points:
+                    first, last = min(point.source_ids), max(point.source_ids)
+                    excerpt = "".join(blocks[first - 1 : last]).strip()[:4000]
+                    if not excerpt:
+                        excerpt = piece_text.strip()[:500]
+                    key = dedup_key(point.business_rule, point.scenario)
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    points.append(
+                        TestPoint(
+                            **point.model_dump(exclude={"source_ids"}),
+                            source_excerpt=excerpt,
+                            id=f"TP-{len(points) + 1:03}",
+                            source_chunk=index,
+                        )
                     )
-                )
-            questions.extend(analysis.open_questions)
+                questions.extend(analysis.open_questions)
 
         unique_questions = list(dict.fromkeys(questions))
         await report(
@@ -430,19 +556,41 @@ class _Pipeline:
                     {"type": "test_case_progress", "stage": "generating", "current": current, "total": len(batches), **details}
                 )
 
+        async def generate_batch_piece(index: int, batch: list[TestPoint]) -> list[Any]:
+            expected = {point.id for point in batch}
+            try:
+                async with semaphore:
+                    output: CaseBatch = await self.ask(
+                        CaseBatch,
+                        self.case_instruction,
+                        {"points": [point.model_dump() for point in batch], "open_questions": questions, "focus": focus},
+                        lambda result, ids=expected: validate_cases(result, ids),
+                    )
+                return list(output.cases)
+            except CaseAgentError as exc:
+                if exc.code in {"llm_schema_invalid", "llm_output_truncated"} and len(batch) > 1:
+                    mid = len(batch) // 2
+                    logger.warning(
+                        "Case batch %d (%d points) failed with %s; splitting into %d + %d",
+                        index,
+                        len(batch),
+                        exc.code,
+                        mid,
+                        len(batch) - mid,
+                    )
+                    left_cases, right_cases = await asyncio.gather(
+                        generate_batch_piece(index, batch[:mid]),
+                        generate_batch_piece(index, batch[mid:]),
+                    )
+                    return [*left_cases, *right_cases]
+                raise
+
         async def run(index: int, batch: list[TestPoint]) -> None:
             nonlocal completed, last_completed, last_cases
-            expected = {point.id for point in batch}
-            async with semaphore:
-                output: CaseBatch = await self.ask(
-                    CaseBatch,
-                    self.case_instruction,
-                    {"points": [point.model_dump() for point in batch], "open_questions": questions, "focus": focus},
-                    lambda result, ids=expected: validate_cases(result, ids),
-                )
-            slots[index - 1] = list(output.cases)
+            batch_cases = await generate_batch_piece(index, batch)
+            slots[index - 1] = batch_cases
             completed += 1
-            last_completed, last_cases = index, len(output.cases)
+            last_completed, last_cases = index, len(batch_cases)
             if completed < len(batches):
                 priority_counts, category_counts = summarize_case_distribution(
                     case for slot in slots if slot for case in slot
