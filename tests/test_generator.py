@@ -338,6 +338,96 @@ class GeneratorTests(unittest.TestCase):
         self.assertGreaterEqual(len(suite.points), 2)
         self.assertEqual(len(suite.cases), len(suite.points))
 
+    def test_checkpoint_resumes_stage1_and_stage2_after_partial_batch_failure(self):
+        import tempfile
+        import httpx
+        from case_agent.services.checkpoints import CheckpointStore
+        from case_agent.services.generator import _is_transient_llm_error
+
+        self.assertTrue(_is_transient_llm_error(httpx.RemoteProtocolError("peer closed")))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cp_store = CheckpointStore(tmp)
+            call_counts = {"analysis": 0, "batch_points": []}
+            fail_second_batch = {"enabled": True}
+
+            async def resuming_invoke(schema, messages):
+                payload = json.loads(messages[1][1])
+                if schema is Analysis:
+                    call_counts["analysis"] += 1
+                    # 生成 4 个测试点 -> Stage 2 按 3 点/批拆成 2 个批次（3 + 1）
+                    return Analysis.model_validate(
+                        {
+                            "points": [
+                                {
+                                    "title": f"测试点 {i}",
+                                    "business_rule": f"业务规则 {i}",
+                                    "scenario": f"测试场景 {i}",
+                                    "source_ids": [1],
+                                }
+                                for i in range(1, 5)
+                            ],
+                            "open_questions": ["待确认项 A"],
+                        }
+                    )
+                pids = [p["id"] for p in payload["points"]]
+                call_counts["batch_points"].append(pids)
+                if fail_second_batch["enabled"] and "TP-004" in pids:
+                    raise CaseAgentError("llm_unavailable", "模拟第 2 批断流", 503)
+                return CaseBatch.model_validate(
+                    {
+                        "cases": [
+                            {
+                                "point_id": pid,
+                                "title": f"验证 {pid}",
+                                "priority": "P1",
+                                "category": "positive",
+                                "preconditions": ["已就绪"],
+                                "test_data": [],
+                                "steps": [{"action": "执行", "expected_result": "返回 200"}],
+                                "assumptions": [],
+                            }
+                            for pid in pids
+                        ]
+                    }
+                )
+
+            # 第 1 次运行：Stage 1 完成、Stage 2 第 1 批完成、第 2 批失败并保留断点
+            with self.assertRaises(CaseAgentError) as caught:
+                asyncio.run(
+                    generate_suite(
+                        ParsedDocument(filename="断点测试.md", markdown=SOURCE),
+                        make_metadata(),
+                        suite_id="suite_" + "d" * 32,
+                        model_id="deepseek-chat",
+                        invoke=resuming_invoke,
+                        checkpoint_store=cp_store,
+                    )
+                )
+            self.assertEqual(caught.exception.code, "llm_unavailable")
+            self.assertEqual(call_counts["analysis"], 1)
+            self.assertEqual(caught.exception.details.get("completed_batches"), 1)
+            self.assertEqual(caught.exception.details.get("total_batches"), 2)
+
+            # 第 2 次重试：应 0 次调用 Stage 1、跳过已完成第 1 批，只跑第 2 批并清理断点
+            fail_second_batch["enabled"] = False
+            call_counts["batch_points"].clear()
+            suite = asyncio.run(
+                generate_suite(
+                    ParsedDocument(filename="断点测试.md", markdown=SOURCE),
+                    make_metadata(),
+                    suite_id="suite_" + "e" * 32,
+                    model_id="deepseek-chat",
+                    invoke=resuming_invoke,
+                    checkpoint_store=cp_store,
+                )
+            )
+            self.assertEqual(call_counts["analysis"], 1)  # Stage 1 未重跑
+            self.assertEqual(call_counts["batch_points"], [["TP-004"]])  # 仅跑了失败的第 2 批
+            self.assertEqual(len(suite.points), 4)
+            self.assertEqual([c.point_id for c in suite.cases], ["TP-001", "TP-002", "TP-003", "TP-004"])
+            self.assertEqual(list(cp_store.root.glob("*.json")), [])  # 成功后断点自动清理
+
 
 if __name__ == "__main__":
     unittest.main()

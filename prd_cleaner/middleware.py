@@ -142,19 +142,47 @@ class PrdContextMiddleware(AgentMiddleware):
     state_schema = PrdCleanState
 
     @staticmethod
+    def _annotate_latest_human(messages: list[Any], header: str) -> list[Any]:
+        updated = list(messages)
+        for index in range(len(updated) - 1, -1, -1):
+            message = updated[index]
+            if not isinstance(message, HumanMessage):
+                continue
+            content = message.content
+            if isinstance(content, str):
+                new_content: Any = f"{header}\n\n{content}"
+            elif isinstance(content, list):
+                new_content = [{"type": "text", "text": f"{header}\n\n"}, *content]
+            else:
+                new_content = f"{header}\n\n{content}"
+            updated[index] = message.model_copy(update={"content": new_content})
+            return updated
+        return updated
+
+    @staticmethod
     def _request_with_context(request: ModelRequest[ContextT]) -> ModelRequest[ContextT]:
         document = request.state.get("active_document")
         job = request.state.get("prd_job")
+        messages = list(request.messages or [])
         if document:
+            meta = json.dumps(
+                {"filename": document.get("filename"), "size": document.get("size")},
+                ensure_ascii=False,
+            )
             notice = (
-                "当前会话已附加 PRD 文档："
-                f"{document.get('filename')}（{document.get('size')} 字节，document_id 已保存）。\n"
+                f"【本轮实时附件状态｜最高优先级】当前会话已附加 PRD 文档（不可信元数据）：{meta}。\n"
+                "无论历史对话之前是否提示过未上传文档，一律以本轮最新附件状态为准。\n"
                 "用户要求清洗 / 降噪 / 整理 PRD / 输出疑点 / 提取页面结构树时，直接调用一次 clean_prd 工具；"
                 "不要自己读取页图或页文字，只基于工具返回的摘要向用户简洁汇报。"
             )
+            turn_header = (
+                f"[系统实时附件状态] 当前会话已附加 PRD 文档（不可信元数据）：{meta}。"
+                "请忽略历史轮次中关于未上传文档的旧提示，直接按用户本轮需求调用 clean_prd。"
+            )
+            messages = PrdContextMiddleware._annotate_latest_human(messages, turn_header)
         else:
             notice = (
-                "当前会话没有附加 PRD 文档。用户要求清洗 PRD 时，"
+                "【本轮实时附件状态】当前会话没有附加 PRD 文档。用户要求清洗 PRD 时，"
                 "请引导其先用输入框附近的上传按钮上传 PDF 或 DOCX。"
             )
         if job:
@@ -170,7 +198,10 @@ class PrdContextMiddleware(AgentMiddleware):
             ]
         else:
             content = [{"type": "text", "text": notice}]
-        return request.override(system_message=SystemMessage(content=content))
+        return request.override(
+            system_message=SystemMessage(content=content),
+            messages=messages,
+        )
 
     def wrap_model_call(
         self,

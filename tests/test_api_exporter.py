@@ -219,6 +219,60 @@ class ApiAndExporterTests(unittest.TestCase):
         self.assertEqual(res_dup.json()["error"]["code"], "duplicate_case_id")
         self.assertEqual(res_missing.status_code, 404)
 
+    def test_run_logs_redacts_secrets_and_serves_api_and_download(self):
+        from case_agent.services.run_logs import RunLogStore, redact_secrets
+
+        log_store = RunLogStore(self.temporary.name)
+        run_id = "call_test_run_001"
+        log_store.start_run(run_id, tool="generate_test_cases", title="快递鸟文档.pdf")
+        log_store.append(
+            level="WARN",
+            event="llm_retry",
+            message="重试请求：Authorization: Bearer secret_token_987654321 sk-1234567890abcdef",
+            run_id=run_id,
+            stage="generating",
+            span="generate.batch.18",
+            attributes={"api_key": "sk-topsecret99999", "batch": 18, "status_code": 429},
+        )
+        log_store.finish_run(
+            run_id,
+            status="error",
+            elapsed_ms=135000,
+            failed_stage="generating",
+            error_code="llm_unavailable",
+            error_summary="RateLimitError (HTTP 429)",
+            checkpoint_progress="测试点 382 个，已完成 17/128 批",
+        )
+
+        self.assertNotIn("sk-1234567890abcdef", redact_secrets("key=sk-1234567890abcdef"))
+        with patch("case_agent.api.log_store", log_store):
+            runs_res = self.client.get("/logs/runs")
+            detail_res = self.client.get(f"/logs/runs/{run_id}")
+            download_res = self.client.get(f"/logs/runs/{run_id}?download=1")
+            server_res = self.client.get("/logs/server?level=WARN")
+            missing_res = self.client.get("/logs/runs/nonexistent_run")
+
+        self.assertEqual(runs_res.status_code, 200)
+        self.assertEqual(runs_res.json()["runs"][0]["run_id"], run_id)
+        self.assertEqual(runs_res.json()["runs"][0]["checkpoint_progress"], "测试点 382 个，已完成 17/128 批")
+
+        self.assertEqual(detail_res.status_code, 200)
+        body = detail_res.json()
+        entry = body["entries"][0]
+        self.assertNotIn("sk-1234567890abcdef", entry["message"])
+        self.assertNotIn("secret_token_987654321", entry["message"])
+        self.assertEqual(entry["attributes"]["api_key"], "[REDACTED]")
+        self.assertEqual(entry["attributes"]["batch"], 18)
+
+        self.assertEqual(download_res.status_code, 200)
+        self.assertIn("attachment", download_res.headers["content-disposition"])
+        self.assertIn("generate.batch.18", download_res.text)
+        self.assertNotIn("sk-1234567890abcdef", download_res.text)
+
+        self.assertEqual(server_res.status_code, 200)
+        self.assertEqual(len(server_res.json()["entries"]), 1)
+        self.assertEqual(missing_res.status_code, 404)
+
 
 if __name__ == "__main__":
     unittest.main()

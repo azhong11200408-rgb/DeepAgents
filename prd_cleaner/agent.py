@@ -147,9 +147,9 @@ def build_agent(model=None, vision=None):
         model=model,
         tools=[clean_prd],
         middleware=[
-            PrdContextMiddleware(),
             # No shell, no state-backed file writes: everything goes through tools.
             FilesystemMiddleware(tools=["read_file"]),
+            PrdContextMiddleware(),
         ],
         system_prompt=MAIN_PROMPT,
         state_schema=PrdCleanState,

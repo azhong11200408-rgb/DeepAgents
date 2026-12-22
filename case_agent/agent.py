@@ -74,7 +74,6 @@ agent = create_deep_agent(
     backend=backend,
     permissions=permissions,
     middleware=[
-        DocumentContextMiddleware(),
         ReloadEditedSkillsMiddleware(),
         FilesystemMiddleware(
             backend=backend,
@@ -85,5 +84,7 @@ agent = create_deep_agent(
             sources=["/skills/builtin/", "/skills/team/"],
             tools=[audit_latest_suite],
         ),
+        # 置于最末：保证实时附件状态紧贴系统提示词末尾，不被 Skills/Filesystem 提示词淹没
+        DocumentContextMiddleware(),
     ],
 )

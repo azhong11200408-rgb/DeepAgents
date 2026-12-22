@@ -17,6 +17,7 @@ from pydantic import Field
 
 from case_agent.errors import CaseAgentError
 from case_agent.schemas import DocumentMetadata, ParsedDocument
+from case_agent.services.checkpoints import checkpoint_store
 from case_agent.services.generator import (
     CATEGORY_ORDER,
     PRIORITY_ORDER,
@@ -26,6 +27,12 @@ from case_agent.services.generator import (
     summarize_case_distribution,
 )
 from case_agent.services.parser import DocumentParser
+from case_agent.services.run_logs import (
+    bind_run_logging,
+    log_run_event,
+    run_log_store,
+    set_log_stage,
+)
 from case_agent.services.skills_loader import (
     list_available_skills,
     load_skill_guidance,
@@ -753,112 +760,215 @@ async def generate_test_cases(
     trace.emit_distribution()
 
     document_id = document.get("document_id", "")
-    try:
-        async with asyncio.timeout(GENERATE_TIMEOUT_SECONDS):
-            stage = "parsing"
-            parse_cached = False
-            trace.record_activity(
-                "parse",
-                kind="parse",
-                title="解析需求文档",
-                status="running",
-                detail="正在准备解析文档",
-            )
-            trace.start_stage("parse", current=0, total=1)
-            trace.emit_distribution()
-
-            def parsing_progress(event: dict) -> None:
-                nonlocal stage, parse_cached
+    doc_title = str(document.get("filename") or document_id or "测试用例生成")
+    with bind_run_logging(
+        tool_call_id,
+        tool="generate_test_cases",
+        title=doc_title,
+        stage="preparing",
+    ):
+        log_run_event(
+            "run_start",
+            f"开始生成测试用例：{doc_title}",
+            stage="preparing",
+            attributes={
+                "document_id": document_id,
+                "locale": locale,
+                "focus": focus_text,
+                "skills": guidance.applied_skills,
+            },
+        )
+        try:
+            async with asyncio.timeout(GENERATE_TIMEOUT_SECONDS):
                 stage = "parsing"
-                parse_cached = parse_cached or bool(event.get("cached"))
-                report(
-                    stage,
-                    cached=event.get("cached"),
-                    cache_source=event.get("cache_source"),
-                    waiting=event.get("waiting"),
-                    detail=event.get("detail"),
-                    elapsed_seconds=event.get("elapsed_seconds"),
-                )
+                set_log_stage(stage)
+                parse_cached = False
                 trace.record_activity(
                     "parse",
+                    kind="parse",
+                    title="解析需求文档",
                     status="running",
-                    detail=event.get("detail") or "正在解析文档",
+                    detail="正在准备解析文档",
                 )
+                trace.start_stage("parse", current=0, total=1)
                 trace.emit_distribution()
 
-            metadata, parsed = await _load_parsed_document(
-                document_id,
-                parsing_progress,
-            )
-            trace.finish_activity(
-                "parse",
-                title="读取已解析文档" if parse_cached else "解析需求文档",
-                detail=(
-                    "已复用解析缓存"
-                    if parse_cached
-                    else f"文档解析完成，共 {len(parsed.markdown)} 字符"
-                ),
-                badge={"text": "缓存命中", "tone": "neutral"} if parse_cached else None,
-            )
-            trace.finish_stage("parse", current=1, total=1)
-            trace.emit_distribution()
+                def parsing_progress(event: dict) -> None:
+                    nonlocal stage, parse_cached
+                    stage = "parsing"
+                    parse_cached = parse_cached or bool(event.get("cached"))
+                    report(
+                        stage,
+                        cached=event.get("cached"),
+                        cache_source=event.get("cache_source"),
+                        waiting=event.get("waiting"),
+                        detail=event.get("detail"),
+                        elapsed_seconds=event.get("elapsed_seconds"),
+                    )
+                    trace.record_activity(
+                        "parse",
+                        status="running",
+                        detail=event.get("detail") or "正在解析文档",
+                    )
+                    trace.emit_distribution()
 
-            stage = "analyzing"
-            report(stage)
-            suite = await generate_suite(
-                parsed,
-                metadata,
-                suite_id=store.new_suite_id(),
-                model_id=os.getenv("DEEPSEEK_MODEL", "deepseek-chat"),
-                locale=locale,
-                focus=focus_text,
-                progress=generation_progress,
-                skill_guidance=guidance,
-            )
-            trace.apply_suite(suite)
-            trace.emit_distribution()
+                metadata, parsed = await _load_parsed_document(
+                    document_id,
+                    parsing_progress,
+                )
+                log_run_event(
+                    "parse_done",
+                    f"文档解析完成（{'命中缓存' if parse_cached else '新解析'}，共 {len(parsed.markdown)} 字符）",
+                    stage="parsing",
+                    attributes={"cached": parse_cached, "chars": len(parsed.markdown)},
+                )
+                trace.finish_activity(
+                    "parse",
+                    title="读取已解析文档" if parse_cached else "解析需求文档",
+                    detail=(
+                        "已复用解析缓存"
+                        if parse_cached
+                        else f"文档解析完成，共 {len(parsed.markdown)} 字符"
+                    ),
+                    badge={"text": "缓存命中", "tone": "neutral"} if parse_cached else None,
+                )
+                trace.finish_stage("parse", current=1, total=1)
+                trace.emit_distribution()
 
-            stage = "saving"
+                stage = "analyzing"
+                set_log_stage(stage)
+                report(stage)
+                suite = await generate_suite(
+                    parsed,
+                    metadata,
+                    suite_id=store.new_suite_id(),
+                    model_id=os.getenv("DEEPSEEK_MODEL", "deepseek-chat"),
+                    locale=locale,
+                    focus=focus_text,
+                    progress=generation_progress,
+                    skill_guidance=guidance,
+                    checkpoint_store=checkpoint_store,
+                )
+                trace.apply_suite(suite)
+                trace.emit_distribution()
+
+                stage = "saving"
+                set_log_stage(stage)
+                report(stage)
+                trace.record_activity(
+                    "save",
+                    kind="save",
+                    title="保存测试用例与导出文件",
+                    status="running",
+                    detail="正在保存结果并准备导出文件",
+                )
+                trace.start_stage("save", current=0, total=1)
+                trace.emit_distribution()
+                store.save_suite(suite)
+                # 生成完 0 成本顺手做一次确定性质量体检，把轻量摘要挂到 artifact
+                audit = audit_test_suite(suite)
+                trace.finish_activity(
+                    "save",
+                    detail=(
+                        f"已保存 {len(suite.points)} 个测试点、{len(suite.cases)} 条测试用例，"
+                        f"质量分 {audit['quality_score']}，可预览并导出 Excel、JSON 或 Markdown"
+                    ),
+                    badge={"text": f"质量分 {audit['quality_score']}", "tone": "added"},
+                )
+                trace.finish_stage("save", current=1, total=1)
+                trace.emit_distribution()
+            stage = "complete"
+            set_log_stage(stage)
+            log_run_event(
+                "run_complete",
+                f"测试用例生成完成：{len(suite.points)} 测试点 / {len(suite.cases)} 用例 / 质量分 {audit['quality_score']}",
+                stage="complete",
+                duration_ms=trace.elapsed_ms(),
+                attributes={
+                    "suite_id": suite.suite_id,
+                    "point_count": len(suite.points),
+                    "case_count": len(suite.cases),
+                    "quality_score": audit["quality_score"],
+                },
+            )
+            run_log_store.finish_run(
+                tool_call_id,
+                status="completed",
+                elapsed_ms=trace.elapsed_ms(),
+            )
             report(stage)
-            trace.record_activity(
-                "save",
-                kind="save",
-                title="保存测试用例与导出文件",
-                status="running",
-                detail="正在保存结果并准备导出文件",
+            artifact = _suite_artifact(suite, trace, audit)
+            return _summary(suite, audit), artifact
+        except CaseAgentError as exc:
+            log_run_event(
+                "run_failed",
+                f"生成失败（{exc.code}）：{exc.message}",
+                level="ERROR",
+                stage=stage,
+                duration_ms=trace.elapsed_ms(),
+                attributes=exc.details or None,
+                exc=exc,
+                error_code=exc.code,
+                include_traceback=False,
             )
-            trace.start_stage("save", current=0, total=1)
-            trace.emit_distribution()
-            store.save_suite(suite)
-            # 生成完 0 成本顺手做一次确定性质量体检，把轻量摘要挂到 artifact
-            audit = audit_test_suite(suite)
-            trace.finish_activity(
-                "save",
-                detail=(
-                    f"已保存 {len(suite.points)} 个测试点、{len(suite.cases)} 条测试用例，"
-                    f"质量分 {audit['quality_score']}，可预览并导出 Excel、JSON 或 Markdown"
-                ),
-                badge={"text": f"质量分 {audit['quality_score']}", "tone": "added"},
+            run_log_store.finish_run(
+                tool_call_id,
+                status="error",
+                elapsed_ms=trace.elapsed_ms(),
+                failed_stage=stage,
+                error_code=exc.code,
+                error_summary=exc.message,
+                checkpoint_progress=str(exc.details.get("checkpoint_progress") or "") or None,
             )
-            trace.finish_stage("save", current=1, total=1)
-            trace.emit_distribution()
-        stage = "complete"
-        report(stage)
-        artifact = _suite_artifact(suite, trace, audit)
-        return _summary(suite, audit), artifact
-    except CaseAgentError as exc:
-        fail_trace(exc.message)
-        report("failed", failed_stage=stage)
-        return f"生成失败（{exc.code}）：{exc.message}", None
-    except TimeoutError:
-        fail_trace("文档处理超时：文档较大或模型响应较慢，可缩小范围后重试。")
-        report("failed", failed_stage=stage)
-        return "生成失败（job_timeout）：文档处理超时：文档较大或模型响应较慢，可缩小范围后重试。", None
-    except Exception:
-        logger.exception("Test case generation failed")
-        fail_trace("服务内部处理失败，请查看后端日志后重试。")
-        report("failed", failed_stage=stage)
-        return "生成失败（internal_error）：服务内部处理失败，请查看后端日志后重试。", None
+            fail_trace(exc.message)
+            report("failed", failed_stage=stage)
+            return f"生成失败（{exc.code}）：{exc.message}", None
+        except TimeoutError as exc:
+            msg = "文档处理超时：文档较大或模型响应较慢，可缩小范围后重试。"
+            log_run_event(
+                "run_timeout",
+                msg,
+                level="ERROR",
+                stage=stage,
+                duration_ms=trace.elapsed_ms(),
+                exc=exc,
+                error_code="job_timeout",
+            )
+            run_log_store.finish_run(
+                tool_call_id,
+                status="error",
+                elapsed_ms=trace.elapsed_ms(),
+                failed_stage=stage,
+                error_code="job_timeout",
+                error_summary=msg,
+            )
+            fail_trace(msg)
+            report("failed", failed_stage=stage)
+            return f"生成失败（job_timeout）：{msg}", None
+        except Exception as exc:
+            logger.exception("Test case generation failed")
+            msg = "服务内部处理失败，请查看运行日志后重试。"
+            log_run_event(
+                "run_internal_error",
+                f"{msg}（{type(exc).__name__}）",
+                level="ERROR",
+                stage=stage,
+                duration_ms=trace.elapsed_ms(),
+                exc=exc,
+                error_code="internal_error",
+                include_traceback=True,
+            )
+            run_log_store.finish_run(
+                tool_call_id,
+                status="error",
+                elapsed_ms=trace.elapsed_ms(),
+                failed_stage=stage,
+                error_code="internal_error",
+                error_summary=str(exc)[:300] or type(exc).__name__,
+            )
+            fail_trace(msg)
+            report("failed", failed_stage=stage)
+            return f"生成失败（internal_error）：{msg}", None
 
 
 @tool(response_format="content_and_artifact")
@@ -954,96 +1064,154 @@ async def supplement_test_cases(
     trace.emit_distribution()
 
     document_id = document.get("document_id", "")
-    try:
-        async with asyncio.timeout(GENERATE_TIMEOUT_SECONDS):
-            stage = "parsing"
-            trace.record_activity("parse", kind="parse", title="读取已解析文档", status="running", detail="正在准备原文依据")
-            trace.start_stage("parse", current=0, total=1)
-            trace.emit_distribution()
-            metadata, parsed = await _load_parsed_document(document_id)
-            trace.finish_activity("parse", detail="文档原文已就绪")
-            trace.finish_stage("parse", current=1, total=1)
-            trace.emit_distribution()
-
-            stage = "analyzing"
-            report(stage)
-
-            async def generation_progress(event: dict) -> None:
-                nonlocal stage
-                if event["stage"] in {"analyzing", "generating"}:
-                    stage = event["stage"]
-                await _relay_generation_progress(trace, report, event)
-
-            if targets:
-                # 只为指定测试点补用例时没有分析阶段，直接把 analyze 标记为完成
-                trace.record_activity(
-                    "analyze-targets",
-                    kind="analyze",
-                    title=f"定位 {len(targets)} 个目标测试点",
-                    status="done",
-                    badge={"text": f"{len(targets)} 个测试点", "tone": "neutral"},
-                )
-                trace.finish_stage("analyze", current=1, total=1)
+    with bind_run_logging(
+        tool_call_id,
+        tool="supplement_test_cases",
+        title=base_suite.title,
+        stage="preparing",
+    ):
+        try:
+            async with asyncio.timeout(GENERATE_TIMEOUT_SECONDS):
+                stage = "parsing"
+                set_log_stage(stage)
+                trace.record_activity("parse", kind="parse", title="读取已解析文档", status="running", detail="正在准备原文依据")
+                trace.start_stage("parse", current=0, total=1)
                 trace.emit_distribution()
-                event_filter = lambda event: event["stage"] != "analyzing"  # noqa: E731
-            else:
-                event_filter = lambda event: True  # noqa: E731
+                metadata, parsed = await _load_parsed_document(document_id)
+                trace.finish_activity("parse", detail="文档原文已就绪")
+                trace.finish_stage("parse", current=1, total=1)
+                trace.emit_distribution()
 
-            async def filtered_progress(event: dict) -> None:
-                if event_filter(event):
-                    await generation_progress(event)
+                stage = "analyzing"
+                set_log_stage(stage)
+                report(stage)
 
-            suite = await supplement_suite(
-                base_suite,
-                parsed_document=parsed,
-                target_point_ids=targets,
-                focus=focus.strip(),
-                suite_id=store.new_suite_id(),
-                model_id=os.getenv("DEEPSEEK_MODEL", "deepseek-chat"),
-                locale=locale,
-                skill_guidance=guidance,
-                progress=filtered_progress,
+                async def generation_progress(event: dict) -> None:
+                    nonlocal stage
+                    if event["stage"] in {"analyzing", "generating"}:
+                        stage = event["stage"]
+                    await _relay_generation_progress(trace, report, event)
+
+                if targets:
+                    # 只为指定测试点补用例时没有分析阶段，直接把 analyze 标记为完成
+                    trace.record_activity(
+                        "analyze-targets",
+                        kind="analyze",
+                        title=f"定位 {len(targets)} 个目标测试点",
+                        status="done",
+                        badge={"text": f"{len(targets)} 个测试点", "tone": "neutral"},
+                    )
+                    trace.finish_stage("analyze", current=1, total=1)
+                    trace.emit_distribution()
+                    event_filter = lambda event: event["stage"] != "analyzing"  # noqa: E731
+                else:
+                    event_filter = lambda event: True  # noqa: E731
+
+                async def filtered_progress(event: dict) -> None:
+                    if event_filter(event):
+                        await generation_progress(event)
+
+                suite = await supplement_suite(
+                    base_suite,
+                    parsed_document=parsed,
+                    target_point_ids=targets,
+                    focus=focus.strip(),
+                    suite_id=store.new_suite_id(),
+                    model_id=os.getenv("DEEPSEEK_MODEL", "deepseek-chat"),
+                    locale=locale,
+                    skill_guidance=guidance,
+                    progress=filtered_progress,
+                )
+                trace.apply_suite(suite)
+                trace.emit_distribution()
+
+                stage = "saving"
+                set_log_stage(stage)
+                report(stage)
+                trace.record_activity("save", kind="save", title="保存合并后的测试套件", status="running", detail="正在保存新版本")
+                trace.start_stage("save", current=0, total=1)
+                trace.emit_distribution()
+                store.save_suite(suite)
+                audit = audit_test_suite(suite)
+                trace.finish_activity(
+                    "save",
+                    detail=f"新增 {len(suite.cases) - len(base_suite.cases)} 条用例，质量分 {audit['quality_score']}，原套件保持不变",
+                    badge={"text": f"质量分 {audit['quality_score']}", "tone": "added"},
+                )
+                trace.finish_stage("save", current=1, total=1)
+                trace.emit_distribution()
+            stage = "complete"
+            run_log_store.finish_run(
+                tool_call_id,
+                status="completed",
+                elapsed_ms=trace.elapsed_ms(),
             )
-            trace.apply_suite(suite)
-            trace.emit_distribution()
-
-            stage = "saving"
             report(stage)
-            trace.record_activity("save", kind="save", title="保存合并后的测试套件", status="running", detail="正在保存新版本")
-            trace.start_stage("save", current=0, total=1)
-            trace.emit_distribution()
-            store.save_suite(suite)
-            audit = audit_test_suite(suite)
-            trace.finish_activity(
-                "save",
-                detail=f"新增 {len(suite.cases) - len(base_suite.cases)} 条用例，质量分 {audit['quality_score']}，原套件保持不变",
-                badge={"text": f"质量分 {audit['quality_score']}", "tone": "added"},
+            added_points = len(suite.points) - len(base_suite.points)
+            added_cases = len(suite.cases) - len(base_suite.cases)
+            summary = (
+                f"已在基线套件上增量补漏：新增 {added_points} 个测试点、{added_cases} 条测试用例，"
+                f"合并后共 {len(suite.points)} 个测试点、{len(suite.cases)} 条用例（新套件 {suite.suite_id}，原套件保持不变）。\n"
+                + _summary(suite, audit)
             )
-            trace.finish_stage("save", current=1, total=1)
-            trace.emit_distribution()
-        stage = "complete"
-        report(stage)
-        added_points = len(suite.points) - len(base_suite.points)
-        added_cases = len(suite.cases) - len(base_suite.cases)
-        summary = (
-            f"已在基线套件上增量补漏：新增 {added_points} 个测试点、{added_cases} 条测试用例，"
-            f"合并后共 {len(suite.points)} 个测试点、{len(suite.cases)} 条用例（新套件 {suite.suite_id}，原套件保持不变）。\n"
-            + _summary(suite, audit)
-        )
-        return summary, _suite_artifact(suite, trace, audit)
-    except CaseAgentError as exc:
-        fail_trace(exc.message)
-        report("failed", failed_stage=stage)
-        return f"补漏失败（{exc.code}）：{exc.message}", None
-    except TimeoutError:
-        fail_trace("文档处理超时，请按业务模块拆分后重试。")
-        report("failed", failed_stage=stage)
-        return "补漏失败（job_timeout）：文档处理超时，请缩小补漏范围后重试。", None
-    except Exception:
-        logger.exception("Test case supplementation failed")
-        fail_trace("服务内部处理失败，请查看后端日志后重试。")
-        report("failed", failed_stage=stage)
-        return "补漏失败（internal_error）：服务内部处理失败，请查看后端日志后重试。", None
+            return summary, _suite_artifact(suite, trace, audit)
+        except CaseAgentError as exc:
+            log_run_event(
+                "supplement_failed",
+                f"补漏失败（{exc.code}）：{exc.message}",
+                level="ERROR",
+                stage=stage,
+                duration_ms=trace.elapsed_ms(),
+                exc=exc,
+                error_code=exc.code,
+            )
+            run_log_store.finish_run(
+                tool_call_id,
+                status="error",
+                elapsed_ms=trace.elapsed_ms(),
+                failed_stage=stage,
+                error_code=exc.code,
+                error_summary=exc.message,
+            )
+            fail_trace(exc.message)
+            report("failed", failed_stage=stage)
+            return f"补漏失败（{exc.code}）：{exc.message}", None
+        except TimeoutError as exc:
+            msg = "文档处理超时，请缩小补漏范围后重试。"
+            log_run_event("supplement_timeout", msg, level="ERROR", stage=stage, exc=exc, error_code="job_timeout")
+            run_log_store.finish_run(
+                tool_call_id,
+                status="error",
+                elapsed_ms=trace.elapsed_ms(),
+                failed_stage=stage,
+                error_code="job_timeout",
+                error_summary=msg,
+            )
+            fail_trace("文档处理超时，请按业务模块拆分后重试。")
+            report("failed", failed_stage=stage)
+            return f"补漏失败（job_timeout）：{msg}", None
+        except Exception as exc:
+            logger.exception("Test case supplementation failed")
+            log_run_event(
+                "supplement_internal_error",
+                f"服务内部处理失败：{type(exc).__name__}",
+                level="ERROR",
+                stage=stage,
+                exc=exc,
+                error_code="internal_error",
+                include_traceback=True,
+            )
+            run_log_store.finish_run(
+                tool_call_id,
+                status="error",
+                elapsed_ms=trace.elapsed_ms(),
+                failed_stage=stage,
+                error_code="internal_error",
+                error_summary=str(exc)[:300] or type(exc).__name__,
+            )
+            fail_trace("服务内部处理失败，请查看运行日志后重试。")
+            report("failed", failed_stage=stage)
+            return "补漏失败（internal_error）：服务内部处理失败，请查看运行日志后重试。", None
 
 
 @tool

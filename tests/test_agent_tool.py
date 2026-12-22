@@ -711,6 +711,49 @@ class AgentToolTests(unittest.TestCase):
 
         asyncio.run(run())
 
+    def test_document_context_middleware_annotates_latest_turn_without_mutating_state(self):
+        from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
+        from case_agent.middleware import DocumentContextMiddleware
+
+        orig_human = HumanMessage(content="下单类接口输出细粒度的测试用例")
+        pinned = HumanMessage(
+            content="pinned skill body",
+            additional_kwargs={"lc_source": "pinned_skill"},
+        )
+        req_messages = [
+            HumanMessage(content="首轮无文档请求"),
+            AIMessage(content="当前会话还没有附加需求文档，请先上传。"),
+            orig_human,
+            pinned,
+        ]
+        captured = {}
+
+        class FakeRequest:
+            def __init__(self):
+                self.state = {
+                    "active_document": {
+                        "document_id": "doc_1",
+                        "filename": "快递鸟接口技术文档v6.0.pdf",
+                        "size": 1428715,
+                    }
+                }
+                self.system_message = SystemMessage(content="BASE_SYSTEM")
+                self.messages = req_messages
+
+            def override(self, **kwargs):
+                captured.update(kwargs)
+                return self
+
+        DocumentContextMiddleware._request_with_context(FakeRequest())
+        # 原消息对象不得被就地修改
+        self.assertEqual(orig_human.content, "下单类接口输出细粒度的测试用例")
+        # 必须标注在真正的最新用户 HumanMessage 上（跳过 pinned_skill）
+        annotated = captured["messages"]
+        self.assertIn("快递鸟接口技术文档v6.0.pdf", annotated[2].content)
+        self.assertIn("下单类接口输出细粒度的测试用例", annotated[2].content)
+        self.assertEqual(annotated[3].content, "pinned skill body")
+        self.assertIn("快递鸟接口技术文档v6.0.pdf", str(captured["system_message"].content))
+
 
 if __name__ == "__main__":
     unittest.main()

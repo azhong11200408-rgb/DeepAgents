@@ -13,10 +13,12 @@ import logging
 import os
 import random
 import re
+import time
 from collections.abc import Awaitable, Callable, Iterable
 from datetime import datetime, timezone
 from typing import Any
 
+import httpx
 from langchain_deepseek import ChatDeepSeek
 from openai import (
     APIConnectionError,
@@ -38,6 +40,7 @@ from case_agent.prompts import (
 from case_agent.schemas import (
     Analysis,
     CaseBatch,
+    CaseDraft,
     DocumentMetadata,
     MAX_DOCUMENT_CHARS,
     MAX_TEST_POINTS,
@@ -45,6 +48,12 @@ from case_agent.schemas import (
     TestCase,
     TestPoint,
     TestSuite,
+)
+from case_agent.services.checkpoints import CheckpointStore, make_checkpoint_key
+from case_agent.services.run_logs import (
+    concise_exception_summary,
+    log_run_event,
+    set_log_stage,
 )
 from case_agent.services.skills_loader import SkillGuidance
 from case_agent.services.validation import (
@@ -212,7 +221,18 @@ def _extract_source_count(schema: type[BaseModel], messages: list) -> int | None
 
 
 def _is_transient_llm_error(exc: Exception) -> bool:
-    if isinstance(exc, (RateLimitError, APIConnectionError, InternalServerError)):
+    if isinstance(
+        exc,
+        (
+            RateLimitError,
+            APIConnectionError,
+            InternalServerError,
+            httpx.TransportError,
+            httpx.TimeoutException,
+            ConnectionError,
+            TimeoutError,
+        ),
+    ):
         return True
     if isinstance(exc, APIStatusError):
         status = getattr(exc, "status_code", None)
@@ -259,6 +279,7 @@ def model_invoker(model_id: str) -> Callable:
         max_transient_attempts = 4
 
         for transient_attempt in range(max_transient_attempts):
+            started = time.monotonic()
             try:
                 response = await active_model.bind(
                     response_format={"type": "json_object"}
@@ -267,6 +288,13 @@ def model_invoker(model_id: str) -> Callable:
                     config={"tags": ["nostream"]},
                 )
                 if response.response_metadata.get("finish_reason") == "length":
+                    log_run_event(
+                        "llm_output_truncated",
+                        f"{schema.__name__} 输出触发长度上限（finish_reason=length）",
+                        level="WARN",
+                        duration_ms=int((time.monotonic() - started) * 1000),
+                        attributes={"schema": schema.__name__, "model": model_id},
+                    )
                     raise CaseAgentError(
                         "llm_output_truncated",
                         "模型输出达到长度上限，请缩小文档范围后重试。",
@@ -278,47 +306,99 @@ def model_invoker(model_id: str) -> Callable:
                     source_count=source_count,
                 )
             except LengthFinishReasonError as exc:
+                log_run_event(
+                    "llm_output_truncated",
+                    f"{schema.__name__} 输出达到长度上限",
+                    level="WARN",
+                    duration_ms=int((time.monotonic() - started) * 1000),
+                    attributes={"schema": schema.__name__, "model": model_id},
+                    exc=exc,
+                )
                 raise CaseAgentError(
                     "llm_output_truncated",
                     "模型输出达到长度上限，请缩小文档范围后重试。",
                     502,
                 ) from exc
             except APITimeoutError as exc:
+                elapsed_ms = int((time.monotonic() - started) * 1000)
                 if transient_attempt + 1 < max_transient_attempts:
                     delay = (2**transient_attempt) + random.uniform(0.1, 0.5)
-                    logger.warning(
-                        "Document model call timed out (attempt %d/%d), retrying in %.1fs",
-                        transient_attempt + 1,
-                        max_transient_attempts,
-                        delay,
+                    log_run_event(
+                        "llm_retry",
+                        f"模型请求超时（第 {transient_attempt + 1}/{max_transient_attempts} 次），{delay:.1f}s 后重试",
+                        level="WARN",
+                        duration_ms=elapsed_ms,
+                        attributes={
+                            "schema": schema.__name__,
+                            "model": model_id,
+                            "attempt": transient_attempt + 1,
+                            "delay_s": round(delay, 2),
+                        },
+                        exc=exc,
                     )
                     await asyncio.sleep(delay)
                     continue
-                raise CaseAgentError("llm_timeout", "模型请求超时，请重试。", 504) from exc
+                cause = concise_exception_summary(exc)
+                log_run_event(
+                    "llm_timeout",
+                    f"模型请求超时且重试耗尽：{cause}",
+                    level="ERROR",
+                    duration_ms=elapsed_ms,
+                    attributes={"schema": schema.__name__, "model": model_id},
+                    exc=exc,
+                    error_code="llm_timeout",
+                    include_traceback=True,
+                )
+                raise CaseAgentError(
+                    "llm_timeout",
+                    f"模型请求超时，请重试。（原因：{cause}）",
+                    504,
+                    details={"cause": cause},
+                ) from exc
             except (CaseAgentError, ValidationError):
                 raise
             except Exception as exc:
+                elapsed_ms = int((time.monotonic() - started) * 1000)
+                cause = concise_exception_summary(exc)
+                status_code = getattr(exc, "status_code", None)
                 if _is_transient_llm_error(exc) and transient_attempt + 1 < max_transient_attempts:
                     delay = (2**transient_attempt) + random.uniform(0.15, 0.6)
-                    logger.warning(
-                        "Transient document model error (%s, status=%s, attempt %d/%d), retrying in %.1fs",
-                        type(exc).__name__,
-                        getattr(exc, "status_code", None),
-                        transient_attempt + 1,
-                        max_transient_attempts,
-                        delay,
+                    log_run_event(
+                        "llm_retry",
+                        f"模型瞬时异常（第 {transient_attempt + 1}/{max_transient_attempts} 次）：{cause}，{delay:.1f}s 后重试",
+                        level="WARN",
+                        duration_ms=elapsed_ms,
+                        attributes={
+                            "schema": schema.__name__,
+                            "model": model_id,
+                            "attempt": transient_attempt + 1,
+                            "delay_s": round(delay, 2),
+                            "status_code": status_code,
+                        },
+                        exc=exc,
                     )
                     await asyncio.sleep(delay)
                     continue
-                logger.warning(
-                    "Document model call failed: %s (status=%s)",
-                    type(exc).__name__,
-                    getattr(exc, "status_code", None),
+                log_run_event(
+                    "llm_unavailable",
+                    f"模型调用失败（重试 {transient_attempt + 1} 次仍失败）：{cause}",
+                    level="ERROR",
+                    duration_ms=elapsed_ms,
+                    attributes={
+                        "schema": schema.__name__,
+                        "model": model_id,
+                        "status_code": status_code,
+                        "attempts": transient_attempt + 1,
+                    },
+                    exc=exc,
+                    error_code="llm_unavailable",
+                    include_traceback=True,
                 )
                 raise CaseAgentError(
                     "llm_unavailable",
-                    "模型请求失败，请检查密钥、额度、模型配置和网络。",
+                    f"模型请求失败，请检查密钥、额度、模型配置和网络。（原因：{cause}）",
                     503,
+                    details={"cause": cause, "status_code": status_code},
                 ) from exc
         raise AssertionError("unreachable")
 
@@ -409,14 +489,11 @@ class _Pipeline:
         progress: Callable[[dict[str, Any]], Awaitable[None]] | None,
         concurrency: int,
         instruction_extra: str = "",
+        checkpoint: dict[str, Any] | None = None,
+        on_checkpoint: Callable[[dict[str, Any]], None] | None = None,
     ) -> tuple[list[TestPoint], list[str]]:
-        """Stage 1: analyze all chunks concurrently; merge in chunk order and dedup."""
-        semaphore = asyncio.Semaphore(max(1, concurrency))
-        # 每个槽位保存 [(sub_chunk_text, Analysis), ...]，支持失败单段自动对半拆解兜底
-        slots: list[list[tuple[str, Analysis]] | None] = [None] * len(chunks)
-        completed = 0
-        instruction = self.analysis_instruction + instruction_extra
-        existing_keys = {dedup_key(point.business_rule, point.scenario) for point in existing_points}
+        """Stage 1: analyze all chunks concurrently with checkpoint resume & partial isolation."""
+        set_log_stage("analyzing")
 
         async def report(stage: str, current: int, **details: Any) -> None:
             if progress:
@@ -424,14 +501,103 @@ class _Pipeline:
                     {"type": "test_case_progress", "stage": stage, "current": current, "total": len(chunks), **details}
                 )
 
+        # 若 Stage 1 断点已完整落盘，直接 0 秒复用全部测试点与待澄清
+        if (
+            checkpoint
+            and checkpoint.get("stage1_done")
+            and checkpoint.get("chunk_count") == len(chunks)
+            and isinstance(checkpoint.get("points"), list)
+        ):
+            try:
+                resumed_points = [TestPoint.model_validate(item) for item in checkpoint["points"]]
+                resumed_questions = [
+                    str(item) for item in checkpoint.get("open_questions", []) if isinstance(item, str)
+                ]
+                log_run_event(
+                    "checkpoint_hit",
+                    f"命中 Stage 1 断点，跳过 {len(chunks)} 段分析，直接复用 {len(resumed_points)} 个测试点与 {len(resumed_questions)} 条待澄清",
+                    stage="analyzing",
+                    attributes={
+                        "chunk_count": len(chunks),
+                        "point_count": len(resumed_points),
+                        "question_count": len(resumed_questions),
+                    },
+                )
+                await report(
+                    "analyzing",
+                    len(chunks),
+                    status="done",
+                    segment=len(chunks),
+                    points_added=len(resumed_points),
+                    questions_added=len(resumed_questions),
+                    point_count=len(resumed_points),
+                    question_count=len(resumed_questions),
+                )
+                return resumed_points, resumed_questions
+            except ValidationError:
+                pass
+
+        # 每个槽位保存 [(sub_chunk_text, Analysis), ...]，支持失败单段自动对半拆解与断点复用
+        slots: list[list[tuple[str, Analysis]] | None] = [None] * len(chunks)
+        completed = 0
+        instruction = self.analysis_instruction + instruction_extra
+        existing_keys = {dedup_key(point.business_rule, point.scenario) for point in existing_points}
+
+        cp_state: dict[str, Any] = dict(checkpoint) if isinstance(checkpoint, dict) else {}
+        if cp_state.get("chunk_count") != len(chunks):
+            cp_state = {
+                "chunk_count": len(chunks),
+                "completed_chunks": {},
+                "stage1_done": False,
+            }
+        saved_chunks = cp_state.setdefault("completed_chunks", {})
+
+        resumed_segments = 0
+        if isinstance(saved_chunks, dict):
+            for key, raw_pieces in list(saved_chunks.items()):
+                try:
+                    idx = int(key)
+                    if not (1 <= idx <= len(chunks)) or not isinstance(raw_pieces, list):
+                        continue
+                    pieces = [
+                        (str(item[0]), Analysis.model_validate(item[1]))
+                        for item in raw_pieces
+                        if isinstance(item, list) and len(item) == 2
+                    ]
+                    if pieces:
+                        slots[idx - 1] = pieces
+                        completed += 1
+                        resumed_segments += 1
+                except (ValueError, ValidationError):
+                    continue
+
+        if resumed_segments:
+            log_run_event(
+                "checkpoint_resume",
+                f"复用 Stage 1 断点进度：已完成 {resumed_segments}/{len(chunks)} 段，继续处理剩余 {len(chunks) - resumed_segments} 段",
+                stage="analyzing",
+                attributes={"resumed_segments": resumed_segments, "total_segments": len(chunks)},
+            )
+
+        def persist_chunk_checkpoint(index: int, pieces: list[tuple[str, Analysis]]) -> None:
+            if on_checkpoint is None:
+                return
+            cp_state["chunk_count"] = len(chunks)
+            cp_state.setdefault("completed_chunks", {})[str(index)] = [
+                [piece_text, analysis.model_dump(mode="json")] for piece_text, analysis in pieces
+            ]
+            on_checkpoint(cp_state)
+
         async def analyze_piece(
+            sem: asyncio.Semaphore,
             index: int,
             piece: str,
             depth: int = 0,
         ) -> list[tuple[str, Analysis]]:
             blocks = [piece[i : i + SOURCE_BLOCK_CHARS] for i in range(0, len(piece), SOURCE_BLOCK_CHARS)]
+            started = time.monotonic()
             try:
-                async with semaphore:
+                async with sem:
                     analysis: Analysis = await self.ask(
                         Analysis,
                         instruction,
@@ -451,28 +617,40 @@ class _Pipeline:
                 ):
                     halves = _split_chunk_in_half(piece)
                     if halves is not None:
-                        logger.warning(
-                            "Segment %d failed with %s (len=%d, depth=%d); splitting into 2 sub-segments",
-                            index,
-                            exc.code,
-                            len(piece),
-                            depth,
+                        log_run_event(
+                            "segment_half_split",
+                            f"分段 {index}/{len(chunks)} 触发 {exc.code}，自动对半拆分为 2 个子段重试（depth={depth + 1}）",
+                            level="WARN",
+                            stage="analyzing",
+                            span=f"analyze.segment.{index}",
+                            duration_ms=int((time.monotonic() - started) * 1000),
+                            attributes={"segment": index, "code": exc.code, "length": len(piece), "depth": depth + 1},
                         )
                         left_res, right_res = await asyncio.gather(
-                            analyze_piece(index, halves[0], depth + 1),
-                            analyze_piece(index, halves[1], depth + 1),
+                            analyze_piece(sem, index, halves[0], depth + 1),
+                            analyze_piece(sem, index, halves[1], depth + 1),
                         )
                         return [*left_res, *right_res]
                 raise
 
-        async def run(index: int, chunk: str) -> None:
+        async def run_one(sem: asyncio.Semaphore, index: int, chunk: str) -> None:
             nonlocal completed, last_completed, last_points, last_questions
-            pieces = await analyze_piece(index, chunk, 0)
+            started = time.monotonic()
+            pieces = await analyze_piece(sem, index, chunk, 0)
             slots[index - 1] = pieces
             completed += 1
             last_completed = index
             last_points = sum(len(analysis.points) for _, analysis in pieces)
             last_questions = sum(len(analysis.open_questions) for _, analysis in pieces)
+            persist_chunk_checkpoint(index, pieces)
+            log_run_event(
+                "segment_done",
+                f"分段 {index}/{len(chunks)} 提取完成：+{last_points} 测试点、+{last_questions} 待澄清",
+                stage="analyzing",
+                span=f"analyze.segment.{index}",
+                duration_ms=int((time.monotonic() - started) * 1000),
+                attributes={"segment": index, "points_added": last_points, "questions_added": last_questions},
+            )
             if completed < len(chunks):
                 await report(
                     "analyzing",
@@ -483,10 +661,88 @@ class _Pipeline:
                     questions_added=last_questions,
                 )
 
-        await report("analyzing", 0, status="running", points_added=0, questions_added=0)
-        last_completed, last_points, last_questions = 0, 0, 0
-        if chunks:
-            await asyncio.gather(*(run(index, chunk) for index, chunk in enumerate(chunks, 1)))
+        await report("analyzing", completed, status="running", points_added=0, questions_added=0)
+        last_completed, last_points, last_questions = resumed_segments, 0, 0
+        pending = [(index, chunk) for index, chunk in enumerate(chunks, 1) if slots[index - 1] is None]
+
+        if pending:
+            primary_sem = asyncio.Semaphore(max(1, concurrency))
+            results = await asyncio.gather(
+                *(run_one(primary_sem, index, chunk) for index, chunk in pending),
+                return_exceptions=True,
+            )
+            failed: list[tuple[int, str, BaseException]] = [
+                (index, chunk, result)
+                for (index, chunk), result in zip(pending, results)
+                if isinstance(result, BaseException)
+            ]
+
+            retryable_failed = [
+                item
+                for item in failed
+                if isinstance(item[2], CaseAgentError)
+                and item[2].code in {"llm_unavailable", "llm_timeout", "llm_schema_invalid", "llm_output_truncated"}
+            ]
+            if retryable_failed and len(pending) > 1:
+                failed_ids = [item[0] for item in retryable_failed]
+                log_run_event(
+                    "analyze_cooldown_retry",
+                    f"Stage 1 首次并发完成 {completed}/{len(chunks)} 段，对失败的 {len(retryable_failed)} 段（{failed_ids[:8]}）降并发冷却补跑",
+                    level="WARN",
+                    stage="analyzing",
+                    attributes={"failed_segments": failed_ids, "completed": completed, "total": len(chunks)},
+                )
+                await asyncio.sleep(1.5)
+                cooldown_sem = asyncio.Semaphore(max(1, min(2, concurrency)))
+                retry_results = await asyncio.gather(
+                    *(run_one(cooldown_sem, index, chunk) for index, chunk, _ in retryable_failed),
+                    return_exceptions=True,
+                )
+                still_failed: list[tuple[int, str, BaseException]] = [
+                    item for item in failed if item not in retryable_failed
+                ]
+                for (index, chunk, _), result in zip(retryable_failed, retry_results):
+                    if isinstance(result, BaseException):
+                        still_failed.append((index, chunk, result))
+                failed = still_failed
+
+            if failed:
+                first_idx, _, first_exc = failed[0]
+                failed_ids = [item[0] for item in failed]
+                cp_hint = (
+                    f"提取测试点已完成 {completed}/{len(chunks)} 段"
+                    if on_checkpoint is not None
+                    else ""
+                )
+                log_run_event(
+                    "analyze_failed",
+                    f"Stage 1 仍有 {len(failed)} 个分段失败（分段 {failed_ids[:10]}），已完成 {completed}/{len(chunks)} 段",
+                    level="ERROR",
+                    stage="analyzing",
+                    span=f"analyze.segment.{first_idx}",
+                    attributes={"failed_segments": failed_ids, "completed": completed, "total": len(chunks)},
+                    exc=first_exc,
+                    include_traceback=True,
+                )
+                if isinstance(first_exc, CaseAgentError):
+                    extra_msg = (
+                        f"（分段 {first_idx}/{len(chunks)} 失败；已保存断点 {completed}/{len(chunks)} 段，重试将直接续跑）"
+                        if on_checkpoint is not None and completed > 0
+                        else ""
+                    )
+                    raise CaseAgentError(
+                        first_exc.code,
+                        first_exc.message + extra_msg,
+                        first_exc.status,
+                        details={
+                            **first_exc.details,
+                            "failed_segments": failed_ids,
+                            "completed_segments": completed,
+                            "total_segments": len(chunks),
+                            "checkpoint_progress": cp_hint,
+                        },
+                    ) from first_exc
+                raise first_exc
 
         points: list[TestPoint] = []
         questions: list[str] = []
@@ -519,6 +775,11 @@ class _Pipeline:
                 questions.extend(analysis.open_questions)
 
         unique_questions = list(dict.fromkeys(questions))
+        if on_checkpoint is not None:
+            cp_state["stage1_done"] = True
+            cp_state["points"] = [point.model_dump(mode="json") for point in points]
+            cp_state["open_questions"] = unique_questions
+            on_checkpoint(cp_state)
         await report(
             "analyzing",
             len(chunks),
@@ -542,13 +803,58 @@ class _Pipeline:
         progress: Callable[[dict[str, Any]], Awaitable[None]] | None,
         concurrency: int,
         case_number_offset: int = 0,
+        checkpoint: dict[str, Any] | None = None,
+        on_checkpoint: Callable[[dict[str, Any]], None] | None = None,
     ) -> list[TestCase]:
-        """Stage 2: generate cases for all batches concurrently; flatten in batch order."""
+        """Stage 2: generate cases concurrently with checkpoint resume & failed-batch isolation."""
+        set_log_stage("generating")
         batch_size = max(1, CASE_POINT_BATCH_SIZE)
         batches = [points[i : i + batch_size] for i in range(0, len(points), batch_size)]
-        semaphore = asyncio.Semaphore(max(1, concurrency))
-        slots: list[list[TestCase] | None] = [None] * len(batches)
+        slots: list[list[CaseDraft] | None] = [None] * len(batches)
         completed = 0
+
+        cp_state: dict[str, Any] = dict(checkpoint) if isinstance(checkpoint, dict) else {}
+        if cp_state.get("batch_count") != len(batches):
+            cp_state["batch_count"] = len(batches)
+            cp_state["completed_batches"] = {}
+        saved_batches = cp_state.setdefault("completed_batches", {})
+
+        resumed_batches = 0
+        if isinstance(saved_batches, dict):
+            for key, raw_cases in list(saved_batches.items()):
+                try:
+                    idx = int(key)
+                    if not (1 <= idx <= len(batches)) or not isinstance(raw_cases, list):
+                        continue
+                    drafts = [CaseDraft.model_validate(item) for item in raw_cases]
+                    if drafts:
+                        slots[idx - 1] = drafts
+                        completed += 1
+                        resumed_batches += 1
+                except (ValueError, ValidationError):
+                    continue
+
+        if resumed_batches:
+            resumed_case_total = sum(len(slot) for slot in slots if slot)
+            log_run_event(
+                "checkpoint_resume",
+                f"命中 Stage 2 断点：复用已完成批次 {resumed_batches}/{len(batches)}（{resumed_case_total} 条用例），继续生成剩余 {len(batches) - resumed_batches} 批",
+                stage="generating",
+                attributes={
+                    "resumed_batches": resumed_batches,
+                    "total_batches": len(batches),
+                    "resumed_cases": resumed_case_total,
+                },
+            )
+
+        def persist_batch_checkpoint(index: int, drafts: list[CaseDraft]) -> None:
+            if on_checkpoint is None:
+                return
+            cp_state["batch_count"] = len(batches)
+            cp_state.setdefault("completed_batches", {})[str(index)] = [
+                draft.model_dump(mode="json") for draft in drafts
+            ]
+            on_checkpoint(cp_state)
 
         async def report(current: int, **details: Any) -> None:
             if progress:
@@ -556,10 +862,15 @@ class _Pipeline:
                     {"type": "test_case_progress", "stage": "generating", "current": current, "total": len(batches), **details}
                 )
 
-        async def generate_batch_piece(index: int, batch: list[TestPoint]) -> list[Any]:
+        async def generate_batch_piece(
+            sem: asyncio.Semaphore,
+            index: int,
+            batch: list[TestPoint],
+        ) -> list[CaseDraft]:
             expected = {point.id for point in batch}
+            started = time.monotonic()
             try:
-                async with semaphore:
+                async with sem:
                     output: CaseBatch = await self.ask(
                         CaseBatch,
                         self.case_instruction,
@@ -570,27 +881,38 @@ class _Pipeline:
             except CaseAgentError as exc:
                 if exc.code in {"llm_schema_invalid", "llm_output_truncated"} and len(batch) > 1:
                     mid = len(batch) // 2
-                    logger.warning(
-                        "Case batch %d (%d points) failed with %s; splitting into %d + %d",
-                        index,
-                        len(batch),
-                        exc.code,
-                        mid,
-                        len(batch) - mid,
+                    log_run_event(
+                        "batch_half_split",
+                        f"批次 {index}/{len(batches)}（{len(batch)} 个测试点）触发 {exc.code}，拆分为 {mid}+{len(batch) - mid} 重试",
+                        level="WARN",
+                        stage="generating",
+                        span=f"generate.batch.{index}",
+                        duration_ms=int((time.monotonic() - started) * 1000),
+                        attributes={"batch": index, "code": exc.code, "point_ids": sorted(expected)},
                     )
                     left_cases, right_cases = await asyncio.gather(
-                        generate_batch_piece(index, batch[:mid]),
-                        generate_batch_piece(index, batch[mid:]),
+                        generate_batch_piece(sem, index, batch[:mid]),
+                        generate_batch_piece(sem, index, batch[mid:]),
                     )
                     return [*left_cases, *right_cases]
                 raise
 
-        async def run(index: int, batch: list[TestPoint]) -> None:
+        async def run_one(sem: asyncio.Semaphore, index: int, batch: list[TestPoint]) -> None:
             nonlocal completed, last_completed, last_cases
-            batch_cases = await generate_batch_piece(index, batch)
+            started = time.monotonic()
+            batch_cases = await generate_batch_piece(sem, index, batch)
             slots[index - 1] = batch_cases
             completed += 1
             last_completed, last_cases = index, len(batch_cases)
+            persist_batch_checkpoint(index, batch_cases)
+            log_run_event(
+                "batch_done",
+                f"批次 {index}/{len(batches)} 生成完成：+{last_cases} 条用例（{[p.id for p in batch]}）",
+                stage="generating",
+                span=f"generate.batch.{index}",
+                duration_ms=int((time.monotonic() - started) * 1000),
+                attributes={"batch": index, "cases_added": last_cases, "point_ids": [p.id for p in batch]},
+            )
             if completed < len(batches):
                 priority_counts, category_counts = summarize_case_distribution(
                     case for slot in slots if slot for case in slot
@@ -605,11 +927,103 @@ class _Pipeline:
                     category_counts=category_counts,
                 )
 
-        priority_counts, category_counts = summarize_case_distribution([])
-        await report(0, status="running", cases_added=0, case_count=0, priority_counts=priority_counts, category_counts=category_counts)
-        last_completed, last_cases = 0, 0
-        if batches:
-            await asyncio.gather(*(run(index, batch) for index, batch in enumerate(batches, 1)))
+        initial_cases = [case for slot in slots if slot for case in slot]
+        priority_counts, category_counts = summarize_case_distribution(initial_cases)
+        await report(
+            completed,
+            status="running",
+            cases_added=len(initial_cases),
+            case_count=len(initial_cases),
+            priority_counts=priority_counts,
+            category_counts=category_counts,
+        )
+        last_completed, last_cases = resumed_batches, 0
+        pending = [(index, batch) for index, batch in enumerate(batches, 1) if slots[index - 1] is None]
+
+        if pending:
+            primary_sem = asyncio.Semaphore(max(1, concurrency))
+            results = await asyncio.gather(
+                *(run_one(primary_sem, index, batch) for index, batch in pending),
+                return_exceptions=True,
+            )
+            failed: list[tuple[int, list[TestPoint], BaseException]] = [
+                (index, batch, result)
+                for (index, batch), result in zip(pending, results)
+                if isinstance(result, BaseException)
+            ]
+
+            # 仅对瞬时/格式异常批次执行降并发冷却补跑，不干扰确定性覆盖率校验测试
+            retryable_failed = [
+                item
+                for item in failed
+                if isinstance(item[2], CaseAgentError)
+                and item[2].code in {"llm_unavailable", "llm_timeout", "llm_schema_invalid", "llm_output_truncated"}
+            ]
+            if retryable_failed and len(pending) > 1:
+                failed_ids = [item[0] for item in retryable_failed]
+                log_run_event(
+                    "generate_cooldown_retry",
+                    f"Stage 2 首次扫描完成 {completed}/{len(batches)} 批，对失败的 {len(retryable_failed)} 批（{failed_ids[:10]}）降并发冷却补跑",
+                    level="WARN",
+                    stage="generating",
+                    attributes={"failed_batches": failed_ids, "completed": completed, "total": len(batches)},
+                )
+                await asyncio.sleep(2.0)
+                cooldown_sem = asyncio.Semaphore(max(1, min(2, concurrency)))
+                retry_results = await asyncio.gather(
+                    *(run_one(cooldown_sem, index, batch) for index, batch, _ in retryable_failed),
+                    return_exceptions=True,
+                )
+                still_failed: list[tuple[int, list[TestPoint], BaseException]] = [
+                    item for item in failed if item not in retryable_failed
+                ]
+                for (index, batch, _), result in zip(retryable_failed, retry_results):
+                    if isinstance(result, BaseException):
+                        still_failed.append((index, batch, result))
+                failed = still_failed
+
+            if failed:
+                first_idx, first_batch, first_exc = failed[0]
+                failed_ids = [item[0] for item in failed]
+                cp_hint = (
+                    f"测试点 {len(points)} 个，用例批次已完成 {completed}/{len(batches)}"
+                    if on_checkpoint is not None
+                    else ""
+                )
+                log_run_event(
+                    "generate_failed",
+                    f"Stage 2 仍有 {len(failed)} 个批次失败（批次 {failed_ids[:12]}，如 {[p.id for p in first_batch]}），已成功保存 {completed}/{len(batches)} 批",
+                    level="ERROR",
+                    stage="generating",
+                    span=f"generate.batch.{first_idx}",
+                    attributes={
+                        "failed_batches": failed_ids,
+                        "completed_batches": completed,
+                        "total_batches": len(batches),
+                        "sample_point_ids": [p.id for p in first_batch],
+                    },
+                    exc=first_exc,
+                    include_traceback=True,
+                )
+                if isinstance(first_exc, CaseAgentError):
+                    extra_msg = (
+                        f"（批次 {first_idx}/{len(batches)} 失败；已自动保存断点：{completed}/{len(batches)} 批已完成，重试将直接续跑剩余批次）"
+                        if on_checkpoint is not None
+                        else ""
+                    )
+                    raise CaseAgentError(
+                        first_exc.code,
+                        first_exc.message + extra_msg,
+                        first_exc.status,
+                        details={
+                            **first_exc.details,
+                            "failed_batches": failed_ids,
+                            "completed_batches": completed,
+                            "total_batches": len(batches),
+                            "checkpoint_progress": cp_hint,
+                        },
+                    ) from first_exc
+                raise first_exc
 
         cases: list[TestCase] = []
         for slot in slots:
@@ -641,6 +1055,7 @@ async def generate_suite(
     progress: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
     skill_guidance: SkillGuidance | None = None,
     concurrency: int | None = None,
+    checkpoint_store: CheckpointStore | None = None,
 ) -> TestSuite:
     if locale not in {"zh", "en"}:
         raise CaseAgentError("invalid_options", "输出语言仅支持 zh 或 en。", 400)
@@ -653,12 +1068,41 @@ async def generate_suite(
     )
 
     chunks = split_document(document.markdown)
+    applied_skills = list(skill_guidance.applied_skills) if skill_guidance is not None else []
+    cp_key: str | None = None
+    cp_state: dict[str, Any] | None = None
+
+    if checkpoint_store is not None:
+        cp_key = make_checkpoint_key(
+            document_markdown=document.markdown,
+            model_id=model_id,
+            locale=locale,
+            focus=focus,
+            applied_skills=applied_skills,
+            chunk_size=DOCUMENT_CHUNK_CHARS,
+            batch_size=max(1, CASE_POINT_BATCH_SIZE),
+        )
+        cp_state = checkpoint_store.load(cp_key) or {
+            "title": metadata.filename,
+            "chunk_count": len(chunks),
+            "completed_chunks": {},
+            "stage1_done": False,
+        }
+
+    def save_cp(state: dict[str, Any]) -> None:
+        nonlocal cp_state
+        cp_state = state
+        if checkpoint_store is not None and cp_key is not None:
+            checkpoint_store.save(cp_key, state)
+
     points, unique_questions = await pipeline.analyze_chunks(
         chunks,
         focus=focus,
         existing_points=[],
         progress=progress,
         concurrency=concurrency,
+        checkpoint=cp_state,
+        on_checkpoint=save_cp if checkpoint_store is not None else None,
     )
     if not points:
         raise CaseAgentError("no_test_points", "未从文档中识别出可测试的业务规则。", 422)
@@ -675,7 +1119,12 @@ async def generate_suite(
         questions=unique_questions,
         progress=progress,
         concurrency=concurrency,
+        checkpoint=cp_state,
+        on_checkpoint=save_cp if checkpoint_store is not None else None,
     )
+
+    if checkpoint_store is not None and cp_key is not None:
+        checkpoint_store.delete(cp_key)
 
     return TestSuite(
         suite_id=suite_id,
@@ -688,7 +1137,7 @@ async def generate_suite(
         points=points,
         cases=cases,
         open_questions=unique_questions,
-        applied_skills=list(skill_guidance.applied_skills) if skill_guidance is not None else [],
+        applied_skills=applied_skills,
     )
 
 

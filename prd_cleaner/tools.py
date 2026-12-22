@@ -21,6 +21,12 @@ from langgraph.config import get_stream_writer
 from langgraph.types import Command
 from pydantic import Field
 
+from case_agent.services.run_logs import (
+    bind_run_logging,
+    log_run_event,
+    run_log_store,
+    set_log_stage,
+)
 from case_agent.services.storage import DocumentStore
 from prd_cleaner.errors import PrdCleanError
 from prd_cleaner.schemas import (
@@ -222,15 +228,31 @@ async def clean_prd(
         emit_progress(stage="failed", failed_stage=stage, detail="当前会话没有附加 PRD 文档")
         return "当前会话没有附加 PRD 文档，请引导用户先用输入框附近的上传按钮上传 PDF、DOCX 或 PPTX。"
 
+    doc_title = str(document.get("filename") or target_id or "PRD 清洗")
+    log_ctx = bind_run_logging(
+        tool_call_id,
+        tool="clean_prd",
+        title=doc_title,
+        stage="preparing",
+    )
+    log_ctx.__enter__()
+    log_run_event(
+        "prd_clean_start",
+        f"开始清洗 PRD：{doc_title}",
+        stage="preparing",
+        attributes={"document_id": target_id, "focus": focus_text, "force": force},
+    )
     try:
         async with asyncio.timeout(_clean_timeout_seconds()):
             metadata, content = document_store.read_source(target_id)
+            run_log_store.update_run_meta(tool_call_id, title=metadata.filename)
             emit_progress(filename=metadata.filename)
 
             # Stage 1: fast local split (PyMuPDF / Office COM) with automatic Docling fallback.
             async def on_parse_progress(stage_name: str, details: dict[str, Any]) -> None:
                 nonlocal stage
                 stage = stage_name
+                set_log_stage(stage_name)
                 detail = str(details.get("detail") or "")
                 trace.record("parse", status="running", detail=detail or "正在拆页与粗清洗")
                 emit_progress(
@@ -424,6 +446,14 @@ async def clean_prd(
                             "error": str(ev.get("error") or "提取失败"),
                             "elapsed_ms": int(ev.get("elapsed_ms") or 0),
                         }
+                        log_run_event(
+                            "prd_page_error",
+                            f"第 {pno} 页提取异常：{ev.get('error') or '提取失败'}",
+                            level="WARN",
+                            stage="extracting",
+                            span=f"prd.page.{pno}",
+                            attributes={"page_no": pno, "route": ev.get("route")},
+                        )
                         done = int(ev.get("completed") or 0)
                         total = int(ev.get("total") or manifest.kept_count)
                         emit_progress(
@@ -454,6 +484,7 @@ async def clean_prd(
 
                 # Stage 3: zero-roundtrip parallel cross-page audit.
                 stage = "auditing"
+                set_log_stage(stage)
                 trace.record(
                     "audit",
                     kind="generate",
@@ -508,6 +539,18 @@ async def clean_prd(
 
             assert audit_result is not None
             total_ms = trace.elapsed_ms()
+            log_run_event(
+                "prd_clean_complete",
+                f"PRD 清洗完成：{len(audit_result.clean_prd.items)} 条需求（{total_ms / 1000:.1f}s）",
+                stage="complete",
+                duration_ms=total_ms,
+                attributes={"job_id": manifest.job_id, "reused_full": reused_full},
+            )
+            run_log_store.finish_run(
+                tool_call_id,
+                status="completed",
+                elapsed_ms=total_ms,
+            )
             summary = _format_clean_summary(
                 manifest=manifest,
                 extraction=extraction,
@@ -556,19 +599,66 @@ async def clean_prd(
             )
     except PrdCleanError as exc:
         active_item = "parse" if stage in {"preparing", "converting", "cleaning"} else "extract" if stage == "extracting" else "audit"
+        log_run_event(
+            "prd_clean_failed",
+            f"PRD 清洗失败（{exc.code}）：{exc.message}",
+            level="ERROR",
+            stage=stage,
+            duration_ms=trace.elapsed_ms(),
+            exc=exc,
+            error_code=exc.code,
+        )
+        run_log_store.finish_run(
+            tool_call_id,
+            status="error",
+            elapsed_ms=trace.elapsed_ms(),
+            failed_stage=stage,
+            error_code=exc.code,
+            error_summary=exc.message,
+        )
         trace.record(active_item, status="error", detail=exc.message)
         emit_progress(stage="failed", failed_stage=stage, detail=exc.message)
         return f"PRD 清洗失败（{exc.code}）：{exc.message}"
-    except TimeoutError:
+    except TimeoutError as exc:
+        msg = "清洗任务超时，请拆分文档或重试（已提取的单页会自动复用缓存）。"
+        log_run_event("prd_clean_timeout", msg, level="ERROR", stage=stage, duration_ms=trace.elapsed_ms(), exc=exc, error_code="timeout")
+        run_log_store.finish_run(
+            tool_call_id,
+            status="error",
+            elapsed_ms=trace.elapsed_ms(),
+            failed_stage=stage,
+            error_code="timeout",
+            error_summary=msg,
+        )
         trace.record("audit" if stage == "auditing" else "extract", status="error", detail="清洗任务超时")
         emit_progress(stage="failed", failed_stage=stage, detail="清洗任务超时")
-        return "PRD 清洗失败（timeout）：清洗任务超时，请拆分文档或重试（已提取的单页会自动复用缓存）。"
-    except Exception:
+        return f"PRD 清洗失败（timeout）：{msg}"
+    except Exception as exc:
         logger.exception("PRD cleaning pipeline failed")
         active_item = "parse" if stage in {"preparing", "converting", "cleaning"} else "extract" if stage == "extracting" else "audit"
-        trace.record(active_item, status="error", detail="服务内部错误，请查看后端日志")
+        log_run_event(
+            "prd_clean_internal_error",
+            f"PRD 清洗内部异常：{type(exc).__name__}",
+            level="ERROR",
+            stage=stage,
+            duration_ms=trace.elapsed_ms(),
+            exc=exc,
+            error_code="internal_error",
+            include_traceback=True,
+        )
+        run_log_store.finish_run(
+            tool_call_id,
+            status="error",
+            elapsed_ms=trace.elapsed_ms(),
+            failed_stage=stage,
+            error_code="internal_error",
+            error_summary=str(exc)[:300] or type(exc).__name__,
+        )
+        trace.record(active_item, status="error", detail="服务内部错误，请查看运行日志")
         emit_progress(stage="failed", failed_stage=stage, detail="服务内部错误")
-        return "PRD 清洗失败（internal_error）：请查看后端日志后重试（已提取的单页会自动复用缓存）。"
+        return "PRD 清洗失败（internal_error）：请查看运行日志后重试（已提取的单页会自动复用缓存）。"
+    finally:
+        log_ctx.__exit__(None, None, None)
 
 
 def _writer():

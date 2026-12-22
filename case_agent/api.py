@@ -20,6 +20,11 @@ from case_agent.errors import CaseAgentError
 from case_agent.schemas import EXTENSIONS, MAX_FILE_BYTES, TestSuite, TestSuiteUpdate
 from case_agent.services.exporter import suite_to_markdown, suite_to_xlsx, suite_to_xmind
 from case_agent.services.parser import validate_file
+from case_agent.services.run_logs import (
+    format_logs_as_text,
+    install_run_log_handler,
+    run_log_store,
+)
 from case_agent.services.skills_loader import (
     get_skill_detail as load_skill_detail,
     list_available_skills,
@@ -36,6 +41,8 @@ MAX_SUITE_UPDATE_BYTES = 10 * 1024 * 1024
 store = DocumentStore()
 # 与 prd_cleaner/tools.py 共用同一套根目录解析（PRD_CLEAN_DATA_DIR / CASE_AGENT_DATA_DIR / .data）
 prd_store = PrdStore()
+log_store = run_log_store
+install_run_log_handler(log_store)
 
 
 def _error(exc: CaseAgentError) -> JSONResponse:
@@ -353,6 +360,49 @@ async def promote_prd_job(request: Request) -> JSONResponse:
         return _error(CaseAgentError("upload_failed", "生成清洗版文档失败，请稍后重试。", 500))
 
 
+async def list_run_logs(request: Request) -> JSONResponse:
+    status = request.query_params.get("status") or None
+    try:
+        limit = int(request.query_params.get("limit", "40"))
+    except ValueError:
+        limit = 40
+    runs = log_store.list_runs(status=status, limit=limit)
+    return JSONResponse({"runs": runs}, headers={"Cache-Control": "no-store"})
+
+
+async def get_run_log_detail(request: Request) -> Response:
+    run_id = request.path_params["run_id"]
+    level = request.query_params.get("level") or None
+    query = request.query_params.get("q") or None
+    detail = log_store.get_run(run_id, level=level, query=query)
+    if detail is None:
+        return _error(CaseAgentError("log_not_found", f"找不到运行日志 {run_id}。", 404))
+    if request.query_params.get("download") == "1":
+        text = format_logs_as_text(detail["entries"], detail["summary"])
+        return Response(
+            text.encode("utf-8"),
+            headers=_prd_attachment_headers(f"run_{detail['summary']['run_id']}.log", "text/plain; charset=utf-8"),
+        )
+    return JSONResponse(detail, headers={"Cache-Control": "no-store"})
+
+
+async def get_server_logs(request: Request) -> Response:
+    level = request.query_params.get("level") or None
+    query = request.query_params.get("q") or None
+    try:
+        limit = int(request.query_params.get("limit", "200"))
+    except ValueError:
+        limit = 200
+    entries = log_store.get_server_logs(level=level, query=query, limit=limit)
+    if request.query_params.get("download") == "1":
+        text = format_logs_as_text(entries)
+        return Response(
+            text.encode("utf-8"),
+            headers=_prd_attachment_headers("deepagents_server.log", "text/plain; charset=utf-8"),
+        )
+    return JSONResponse({"entries": entries, "total": len(entries)}, headers={"Cache-Control": "no-store"})
+
+
 def create_app() -> Starlette:
     return Starlette(
         routes=[
@@ -365,6 +415,9 @@ def create_app() -> Starlette:
             Route("/prd-jobs/{job_id}/clean-prd", get_prd_clean_prd, methods=["GET"]),
             Route("/prd-jobs/{job_id}/issues", get_prd_issues, methods=["GET"]),
             Route("/prd-jobs/{job_id}/promote-to-document", promote_prd_job, methods=["POST"]),
+            Route("/logs/runs", list_run_logs, methods=["GET"]),
+            Route("/logs/runs/{run_id}", get_run_log_detail, methods=["GET"]),
+            Route("/logs/server", get_server_logs, methods=["GET"]),
         ]
     )
 
